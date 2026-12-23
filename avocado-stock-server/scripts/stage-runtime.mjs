@@ -68,10 +68,16 @@ async function main() {
     ['-NoProfile', '-Command', `Expand-Archive -Path '${zipPath}' -DestinationPath '${ROOT}' -Force`],
   );
 
-  const extractedDir = path.join(ROOT, `node-${NODE_VERSION}-win-x64`);
-  if (!fs.existsSync(extractedDir)) {
-    throw new Error(`extracted dir not found: ${extractedDir}`);
+  // Find the extracted directory (nodejs.org zips extract to node-vX.Y.Z-win-x64)
+  const extractedDirs = fs.readdirSync(ROOT).filter(name =>
+    name.startsWith(`node-${NODE_VERSION}-win-x64`) && fs.statSync(path.join(ROOT, name)).isDirectory()
+  );
+  
+  if (extractedDirs.length === 0) {
+    throw new Error(`No extracted directory found matching node-${NODE_VERSION}-win-x64`);
   }
+  
+  const extractedDir = path.join(ROOT, extractedDirs[0]);
 
   const keep = ['node.exe', 'node.dll', 'LICENSE', 'README.md', 'README.changelog.md'];
   for (const name of keep) {
