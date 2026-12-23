@@ -32,16 +32,22 @@ const DOWNLOAD_URL = `https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSIO
 const pipelineAsync = promisify(pipeline);
 const execFileAsync = promisify(execFile);
 
-/** Extract a zip with tar.exe (pre-installed on Windows 10/11 + GitHub runners). */
+/**
+ * Extract a zip with tar.exe (pre-installed on Windows 10/11 + GitHub runners).
+ * `--strip-components=1` drops the zip's single root folder (node-vX.Y.Z-win-x64)
+ * so the extracted contents land directly in destDir. This removes any
+ * dependency on the zip's root folder name matching what we expect.
+ */
 async function extractZip(zipPath, destDir) {
   try {
-    await execFileAsync('tar.exe', ['-xf', zipPath, '-C', destDir]);
-    console.log('[stage:runtime] extracted with tar.exe');
+    await execFileAsync('tar.exe', ['-xf', zipPath, '-C', destDir, '--strip-components=1']);
+    console.log('[stage:runtime] extracted with tar.exe (strip-components)');
     return;
   } catch (err) {
     console.warn(`[stage:runtime] tar.exe failed (${err.message}) — trying Expand-Archive fallback`);
   }
-  // Fallback: PowerShell Expand-Archive.
+  // Fallback: PowerShell Expand-Archive. It extracts into a node-vX.Y.Z-win-x64
+  // subfolder; findNodeExe() handles locating node.exe either way.
   await execFileAsync('powershell.exe', ['-NoProfile', '-Command', `Expand-Archive -Path '${zipPath}' -DestinationPath '${destDir}' -Force`]);
 }
 
@@ -77,31 +83,53 @@ async function main() {
 
   await extractZip(zipPath, extractRoot);
 
-  // nodejs.org zips extract to a single top-level dir: node-vX.Y.Z-win-x64.
-  const entries = fs.readdirSync(extractRoot);
-  const extractedDir = entries
-    .filter((name) => fs.statSync(path.join(extractRoot, name)).isDirectory() && name.startsWith('node-'))
-    .map((name) => path.join(extractRoot, name))
-    .find(Boolean);
+  // Locate node.exe dynamically. The zip's root folder name can differ across
+  // toolchains (tar.exe, Expand-Archive, 7z), so never assume a fixed path.
+  // Search the extracted tree for the node.exe we need.
+  function findNodeExe(dir) {
+    try {
+      const stack = [dir];
+      while (stack.length) {
+        const current = stack.pop();
+        let names;
+        try { names = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
+        for (const entry of names) {
+          const full = path.join(current, entry.name);
+          if (entry.isDirectory()) {
+            stack.push(full);
+          } else if (entry.name === 'node.exe') {
+            return full;
+          }
+        }
+      }
+    } catch { /* not found */ }
+    return null;
+  }
 
-  if (!extractedDir) {
-    // Some Extract-Archive paths write the files directly into destDir.
-    if (fs.existsSync(path.join(extractRoot, 'node.exe'))) {
-      console.log('[stage:runtime] files extracted directly into destination root.');
-      fs.cpSync(extractRoot, RUNTIME_DIR, { recursive: true, force: true });
-    } else {
-      throw new Error(
-        `extraction produced neither a node-v* directory nor node.exe. ` +
-          `Extract root contents: ${entries.join(', ') || '(empty)'}`,
-      );
+  const nodeExePath = findNodeExe(extractRoot);
+  if (!nodeExePath) {
+    throw new Error(
+      `node.exe was not found anywhere under ${extractRoot}. ` +
+        `Extract root contents: ${fs.readdirSync(extractRoot).join(', ') || '(empty)'}`,
+    );
+  }
+
+  // Copy the runtime files we ship. `lib/` holds node_modules stubs (needed by
+  // node.exe for the inspector / internal modules), so include it.
+  const extractedDir = path.dirname(nodeExePath); // the folder holding node.exe
+  const keep = ['node.exe', 'node.dll', 'LICENSE', 'README.md', 'README.changelog.md'];
+  for (const name of keep) {
+    const from = path.join(extractedDir, name);
+    const to = path.join(RUNTIME_DIR, name);
+    if (fs.existsSync(from)) {
+      if (fs.statSync(from).isDirectory()) fs.cpSync(from, to, { recursive: true });
+      else fs.copyFileSync(from, to);
     }
-  } else {
-    const keep = ['node.exe', 'node.dll', 'LICENSE', 'README.md', 'README.changelog.md'];
-    for (const name of keep) {
-      const from = path.join(extractedDir, name);
-      const to = path.join(RUNTIME_DIR, name);
-      if (fs.existsSync(from)) fs.copyFileSync(from, to);
-    }
+  }
+  // Copy lib/ recursively if present next to node.exe.
+  const libSrc = path.join(extractedDir, 'lib');
+  if (fs.existsSync(libSrc)) {
+    fs.cpSync(libSrc, path.join(RUNTIME_DIR, 'lib'), { recursive: true, force: true });
   }
 
   if (!fs.existsSync(path.join(RUNTIME_DIR, 'node.exe'))) {
