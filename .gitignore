@@ -1,19 +1,34 @@
 # Dependencies
 node_modules/
 
-# Build output
+# Build output (client)
 dist/
 dist-electron/
 release/
+
+# Build output (server gateway)
+avocado-stock-server/dist/
+avocado-stock-server/release-server/
+avocado-stock-server/api/
+avocado-stock-server/runtime/
+avocado-stock-server/tray/dist/
+avocado-stock-server/build/installer/**
 
 # Logs
 *.log
 
 # Environment
 .env
+avocado-stock-server/.env
 
 # Smoke/test data
 .smoke/
+avocado-stock-server/data/
+
+# Temporary diagnostics
+*.bundle
+.tmp-*
+avocado-stock-server/.tmp-*
 
 # OS
 .DS_Store
