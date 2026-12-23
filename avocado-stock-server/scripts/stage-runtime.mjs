@@ -3,16 +3,17 @@
 // into avocado-stock-server/runtime/.
 //
 // Why a pinned runtime:
+//   * better-sqlite3 / bcrypt are native addons compiled against a specific
+//     Node ABI. Shipping our own runtime makes CI deterministic: CI builds
+//     node_modules on the exact Node version it bundles, so the ABI can never
+//     mismatch on a customer PC.
 //
-//   * `better-sqlite3` and `bcrypt` are native addons compiled against a
-//     specific Node ABI (node-gyp / prebuilds). If the target machine ships a
-//     different Node, `napi-build` can silently fail or crash at runtime.
-//   * Shipping our own runtime removes "install Node 20+" from the operator's
-//     job and makes CI deterministic: CI builds node_modules on the exact
-//     Node version it bundles, so the ABI can never mismatch on a customer PC.
-//
-// The runtime is downloaded only once per release (at package time, not at
-// install time), so offline machines still get a complete installer.
+// Extraction strategy:
+//   Expand-Archive (PowerShell) proved unreliable on GitHub Actions runners —
+//   it occasionally exits 0 while leaving the extraction incomplete. We use
+//   tar.exe instead, which is pre-installed on every Windows 10/11 and GitHub
+//   Actions runner, handles both .zip and .tar.gz, and fails loudly when it
+//   cannot extract.
 // ============================================================================
 
 import { execFile } from 'node:child_process';
@@ -24,16 +25,25 @@ import { promisify } from 'node:util';
 const ROOT = path.resolve(import.meta.dirname, '..');
 const RUNTIME_DIR = path.join(ROOT, 'runtime');
 
-// Pin this to a Node 22 LTS release published at
-// https://nodejs.org/dist/v22.x.x/node-v22.x.x-win-x64.zip .
-// Update both fields together when rolling the runtime forward.
 const NODE_VERSION = 'v22.12.0';
-const NODE_ABI = 115; // Node 22.x ABI — bump if NODE_VERSION ever changes.
-// Mirror URL (nodejs.org serves this directly; add a fallback host if needed).
+const NODE_ABI = 115; // Node 22.x ABI — bump if NODE_VERSION changes.
 const DOWNLOAD_URL = `https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-win-x64.zip`;
 
 const pipelineAsync = promisify(pipeline);
 const execFileAsync = promisify(execFile);
+
+/** Extract a zip with tar.exe (pre-installed on Windows 10/11 + GitHub runners). */
+async function extractZip(zipPath, destDir) {
+  try {
+    await execFileAsync('tar.exe', ['-xf', zipPath, '-C', destDir]);
+    console.log('[stage:runtime] extracted with tar.exe');
+    return;
+  } catch (err) {
+    console.warn(`[stage:runtime] tar.exe failed (${err.message}) — trying Expand-Archive fallback`);
+  }
+  // Fallback: PowerShell Expand-Archive.
+  await execFileAsync('powershell.exe', ['-NoProfile', '-Command', `Expand-Archive -Path '${zipPath}' -DestinationPath '${destDir}' -Force`]);
+}
 
 async function main() {
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
@@ -60,43 +70,50 @@ async function main() {
   await pipelineAsync(response.body, fs.createWriteStream(zipPath));
   console.log(`[stage:runtime] downloaded ${zipPath}`);
 
-  // Extract node.exe (and node.dll, the V8 snapshot .bin files) into runtime/.
-  // A full Node zip is ~25 MB; we only need node.exe + its sidecar DLLs/bin.
-  // PowerShell Expand-Archive is always available on Windows 10/11.
-  await execFileAsync(
-    'powershell.exe',
-    ['-NoProfile', '-Command', `Expand-Archive -Path '${zipPath}' -DestinationPath '${ROOT}' -Force`],
-  );
+  // Extract into a temp dir so a partial extraction never pollutes ROOT.
+  const extractRoot = path.join(ROOT, `.runtime-extract-${NODE_VERSION}`);
+  fs.rmSync(extractRoot, { recursive: true, force: true });
+  fs.mkdirSync(extractRoot, { recursive: true });
 
-  // Find the extracted directory (nodejs.org zips extract to node-vX.Y.Z-win-x64)
-  const extractedDirs = fs.readdirSync(ROOT).filter(name =>
-    name.startsWith(`node-${NODE_VERSION}-win-x64`) && fs.statSync(path.join(ROOT, name)).isDirectory()
-  );
-  
-  if (extractedDirs.length === 0) {
-    throw new Error(`No extracted directory found matching node-${NODE_VERSION}-win-x64`);
+  await extractZip(zipPath, extractRoot);
+
+  // nodejs.org zips extract to a single top-level dir: node-vX.Y.Z-win-x64.
+  const entries = fs.readdirSync(extractRoot);
+  const extractedDir = entries
+    .filter((name) => fs.statSync(path.join(extractRoot, name)).isDirectory() && name.startsWith('node-'))
+    .map((name) => path.join(extractRoot, name))
+    .find(Boolean);
+
+  if (!extractedDir) {
+    // Some Extract-Archive paths write the files directly into destDir.
+    if (fs.existsSync(path.join(extractRoot, 'node.exe'))) {
+      console.log('[stage:runtime] files extracted directly into destination root.');
+      fs.cpSync(extractRoot, RUNTIME_DIR, { recursive: true, force: true });
+    } else {
+      throw new Error(
+        `extraction produced neither a node-v* directory nor node.exe. ` +
+          `Extract root contents: ${entries.join(', ') || '(empty)'}`,
+      );
+    }
+  } else {
+    const keep = ['node.exe', 'node.dll', 'LICENSE', 'README.md', 'README.changelog.md'];
+    for (const name of keep) {
+      const from = path.join(extractedDir, name);
+      const to = path.join(RUNTIME_DIR, name);
+      if (fs.existsSync(from)) fs.copyFileSync(from, to);
+    }
   }
-  
-  const extractedDir = path.join(ROOT, extractedDirs[0]);
 
-  const keep = ['node.exe', 'node.dll', 'LICENSE', 'README.md', 'README.changelog.md'];
-  for (const name of keep) {
-    const from = path.join(extractedDir, name);
-    const to = path.join(RUNTIME_DIR, name);
-    if (!fs.existsSync(from)) continue;
-    fs.cpSync(from, to, { recursive: true, force: true });
+  if (!fs.existsSync(path.join(RUNTIME_DIR, 'node.exe'))) {
+    throw new Error(`node.exe was not extracted into ${RUNTIME_DIR}`);
   }
 
-  // Write the version marker so later runs know what is staged.
-  fs.writeFileSync(
-    marker,
-    JSON.stringify({ nodeVersion: NODE_VERSION, nodeAbi: NODE_ABI }, null, 2),
-    'utf8',
-  );
+  // Write the version marker.
+  fs.writeFileSync(marker, JSON.stringify({ nodeVersion: NODE_VERSION, nodeAbi: NODE_ABI }, null, 2), 'utf8');
 
-  // Cleanup: remove the zip and the extracted directory to keep the repo tidy.
+  // Cleanup.
   fs.rmSync(zipPath, { force: true });
-  fs.rmSync(extractedDir, { recursive: true, force: true });
+  fs.rmSync(extractRoot, { recursive: true, force: true });
 
   console.log(`[stage:runtime] staged node.exe + DLLs at ${RUNTIME_DIR}`);
   console.log(`[stage:runtime] wrote ${path.relative(ROOT, marker)}`);
