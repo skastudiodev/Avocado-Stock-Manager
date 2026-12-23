@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Avocado Stock Gateway</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #f5f5f7; color: #1a1a1a; }
+  header { background: #1a1a1a; color: #fff; padding: 16px 24px; display: flex; align-items: center; gap: 12px; }
+  header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: 0.4px; text-transform: uppercase; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 2px rgba(34,197,94,0.2); }
+  .dot.stopped { background: #ef4444; box-shadow: 0 0 0 2px rgba(239,68,68,0.2); }
+  .dot.starting { background: #eab308; box-shadow: 0 0 0 2px rgba(234,179,8,0.2); }
+  main { padding: 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
+  @media (max-width: 700px) { main { grid-template-columns: 1fr; } }
+  .card { background: #fff; border-radius: 10px; border: 1px solid #e5e7eb; padding: 20px; }
+  .card h2 { font-size: 14px; margin: 0 0 12px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.5px; }
+  .row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #f3f4f6; }
+  .row:last-child { border-bottom: none; }
+  .k { color: #6b7280; font-size: 14px; }
+  .v { font-weight: 500; font-size: 14px; }
+  .v.bad { color: #dc2626; }
+  .v.good { color: #16a34a; }
+  .v.warn { color: #ca8a04; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
+  .logcard { grid-column: 1 / -1; height: 300px; overflow: auto; background: #111827; color: #d1d5db; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.4; border-radius: 10px; border: 1px solid #e5e7eb; padding: 12px; display: flex; flex-direction: column-reverse; }
+  .logline { white-space: pre-wrap; margin: 2px 0; }
+  .logline.api { color: #60a5fa; }
+  .logline.api-stderr { color: #fca5a5; }
+  .logline.gw { color: #a5b4fc; }
+  .controls { grid-column: 1 / -1; display: flex; gap: 10px; margin-top: 8px; }
+  button { background: #1a1a1a; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+  button:hover { background: #374151; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  button.secondary { background: #e5e7eb; color: #111827; }
+  button.secondary:hover { background: #d1d5db; }
+  .hint { font-size: 12px; color: #6b7280; margin-top: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <span id="statusDot" class="dot stopped"></span>
+  <h1 id="statusTitle">Avocado Stock Gateway — starting…</h1>
+</header>
+<main>
+  <div class="card">
+    <h2>API Process</h2>
+    <div class="row"><span class="k">Status</span><span id="statusVal" class="v bad">stopped</span></div>
+    <div class="row"><span class="k">PID</span><span id="pidVal" class="v mono">—</span></div>
+    <div class="row"><span class="k">Port</span><span id="portVal" class="v mono">3001</span></div>
+    <div class="row"><span class="k">Uptime</span><span id="uptimeVal" class="v mono">—</span></div>
+    <div class="row"><span class="k">Mode</span><span class="v mono">gateway (tray)</span></div>
+  </div>
+  <div class="card">
+    <h2>Version</h2>
+    <div class="row"><span class="k">Installed</span><span id="installedVal" class="v mono">—</span></div>
+    <div class="row"><span class="k">Latest</span><span id="latestVal" class="v mono">—</span></div>
+    <div class="row"><span class="k">Update</span><span id="updateVal" class="v bad">checking…</span></div>
+  </div>
+  <div class="card logcard" id="apiLog"></div>
+  <div class="controls">
+    <button id="btnRefresh">Refresh</button>
+    <button id="btnRestart" class="secondary">Restart API</button>
+    <button id="btnOpenLogs" class="secondary">Open Logs</button>
+  </div>
+  <p class="hint">Logs stream live from the API process (api.log) and the gateway (gateway.log) in %ProgramData%\avocado-stock\logs.</p>
+</main>
+<script>
+  (() => {
+    const gw = window.gateway;
+    const $ = (id) => document.getElementById(id);
+    const statusDot = $('statusDot');
+    const statusTitle = $('statusTitle');
+    const statusVal = $('statusVal');
+    const pidVal = $('pidVal');
+    const portVal = $('portVal');
+    const uptimeVal = $('uptimeVal');
+    const installedVal = $('installedVal');
+    const latestVal = $('latestVal');
+    const updateVal = $('updateVal');
+    const apiLog = $('apiLog');
+
+    let refreshTimer = null;
+
+    function render(snapshot) {
+      const running = snapshot.running;
+      statusDot.className = 'dot ' + (running ? 'good' : 'stopped');
+      statusTitle.textContent = running ? 'Avocado Stock Gateway — running' : 'Avocado Stock Gateway — stopped';
+      statusVal.textContent = running ? 'running' : 'stopped';
+      statusVal.className = running ? 'v good' : 'v bad';
+      pidVal.textContent = snapshot.pid ?? '—';
+      portVal.textContent = snapshot.port ?? '3001';
+      uptimeVal.textContent = snapshot.uptime != null ? snapshot.uptime + ' s' : '—';
+    }
+
+    function appendLog(kind, text) {
+      const div = document.createElement('div');
+      div.className = 'logline ' + kind;
+      div.textContent = text;
+      apiLog.appendChild(div);
+      apiLog.scrollTop = apiLog.scrollHeight;
+      // keep the log bounded
+      while (apiLog.children.length > 400) apiLog.removeChild(apiLog.firstChild);
+    }
+
+    gw.onApiLog((text) => appendLog('api', text));
+    gw.onGwLog((text) => appendLog('gw', text));
+    gw.onUpdate((data) => {
+      installedVal.textContent = data.running ?? '—';
+      latestVal.textContent = data.latest ?? '—';
+      if (data.outOfDate) {
+        updateVal.textContent = 'UPDATE AVAILABLE';
+        updateVal.className = 'v bad';
+      } else if (data.outOfDate === false) {
+        updateVal.textContent = 'Up to date';
+        updateVal.className = 'v good';
+      } else {
+        updateVal.textContent = '—';
+        updateVal.className = 'v';
+      }
+    });
+
+    async function refresh() {
+      try {
+        const s = await gw.snapshot();
+        render(s);
+      } catch (e) {
+        // ignore, keep last snapshot
+      }
+    }
+
+    $('btnRefresh').onclick = refresh;
+    $('btnRestart').onclick = async () => {
+      // Restart is handled via the tray menu for now; refresh to re-check.
+      await refresh();
+    };
+    $('btnOpenLogs').onclick = async () => {
+      await window.electron?.shell?.openPath?.('%PROGRAMDATA%\\avocado-stock\\logs');
+    };
+
+    refresh();
+    refreshTimer = setInterval(refresh, 3000);
+  })();
+</script>
+</body>
+</html>

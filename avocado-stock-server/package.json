@@ -1,0 +1,53 @@
+{
+  "name": "avocado-stock-server",
+  "productName": "Avocado Stock Server",
+  "version": "1.0.2",
+  "description": "Avocado Stock Manager application server: Fastify API + SQLite, runnable as a script, a supervised gateway with a system-tray icon, or a Windows service.",
+  "author": "skastudiodev",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "main": "dist/main.js",
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "start": "node dist/main.js",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.gateway.json",
+    "build:api": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "build:gateway": "tsc -p tsconfig.gateway.json",
+    "stage:runtime": "node scripts/stage-runtime.mjs",
+    "stage:deps": "node scripts/stage-deps.mjs",
+    "rebuild-native": "node scripts/rebuild-native.mjs",
+    "dist:server": "node scripts/package-server.mjs"
+  },
+  "dependencies": {
+    "@fastify/cors": "^9.0.1",
+    "bcrypt": "^6.0.0",
+    "better-sqlite3": "^12.11.1",
+    "bonjour-service": "^1.4.4",
+    "dotenv": "^16.4.5",
+    "fastify": "^4.26.2",
+    "jsonwebtoken": "^9.0.2",
+    "multer": "^2.5.0",
+    "zod": "^3.22.4"
+  },
+  "devDependencies": {
+    "@types/bcrypt": "^5.0.2",
+    "@types/better-sqlite3": "^7.6.8",
+    "@types/cors": "^2.8.17",
+    "@types/jsonwebtoken": "^9.0.5",
+    "@types/multer": "^2.3.0",
+    "@types/node": "^22.10.5",
+    "electron": "^45.7.0",
+    "electron-builder": "^25.1.8",
+    "node-gyp": "^10.2.0",
+    "tsx": "^4.7.1",
+    "typescript": "^5.3.3"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "allowScripts": {
+    "better-sqlite3@12.11.1": true,
+    "bcrypt@6.0.0": true
+  }
+}

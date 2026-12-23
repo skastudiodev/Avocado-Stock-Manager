@@ -1,0 +1,49 @@
+{
+  "appId": "com.skastudiodev.avocadostockserver",
+  "productName": "Avocado Stock Server",
+  "copyright": "Copyright © skastudiodev",
+  "directories": {
+    "output": "release-server",
+    "buildResources": "build"
+  },
+  "extraMetadata": {
+    "name": "avocado-stock-server",
+    "version": "1.0.2",
+    "main": "tray/dist/main.js"
+  },
+  "files": [
+    "tray/**/*",
+    "!tray/node_modules/**",
+    "!tray/src/**",
+    "!tray/package.json"
+  ],
+  "extraFiles": [
+    { "from": "runtime", "to": "runtime", "filter": ["**/*"] },
+    { "from": "api", "to": "api", "filter": ["**/*"] },
+    { "from": "tray/run-gateway.ps1", "to": "run-gateway.ps1" },
+    { "from": "tray/AvocadoStockServer.service.xml", "to": "AvocadoStockServer.service.xml" }
+  ],
+  "win": {
+    "target": [{ "target": "nsis", "arch": ["x64"] }],
+    "icon": "tray/assets/tray-icon.ico",
+    "requestedExecutionLevel": "highestAvailable",
+    "signAndEditExecutable": true
+  },
+  "nsis": {
+    "oneClick": false,
+    "perMachine": true,
+    "allowElevation": true,
+    "allowToChangeInstallationDirectory": true,
+    "createDesktopShortcut": true,
+    "createStartMenuShortcut": true,
+    "shortcutName": "Avocado Stock Gateway",
+    "include": "build/installer.nsh",
+    "uninstallDisplayName": "Avocado Stock Server",
+    "artifactName": "AvocadoStockServer-${version}-Setup.${ext}",
+    "installerIcon": "tray/assets/tray-icon.ico",
+    "uninstallerIcon": "tray/assets/tray-icon.ico"
+  },
+  "npmRebuild": false,
+  "electronVersion": "45.7.0",
+  "compression": "store"
+}

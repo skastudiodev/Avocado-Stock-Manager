@@ -1,0 +1,244 @@
+name: Build & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  # -----------------------------------------------------------------------
+  # Client (Electron desktop app) installer
+  # -----------------------------------------------------------------------
+  build-windows:
+    name: Build Windows Client Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify package.json version matches tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./package.json').version")"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "Tag v$TAG does not match package.json version $PKG — refusing to build."
+            exit 1
+          fi
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Build renderer
+        run: npm run build:renderer
+
+      - name: Build Electron
+        run: npm run build:electron
+
+      - name: Package client with electron-builder
+        run: npm run dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Upload Windows client installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-client-installer
+          path: release/*.exe
+          retention-days: 30
+
+  # -----------------------------------------------------------------------
+  # Server (Avocado Stock Gateway) installer
+  # -----------------------------------------------------------------------
+  build-server-windows:
+    name: Build Windows Server (Gateway) Installer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Verify server package.json version matches tag
+        if: startsWith(github.ref, 'refs/tags/')
+        shell: bash
+        run: |
+          TAG="${GITHUB_REF_NAME#v}"
+          PKG="$(node -p "require('./avocado-stock-server/package.json').version")"
+          if [ "$TAG" != "$PKG" ]; then
+            echo "Tag v$TAG does not match avocado-stock-server version $PKG — refusing to build."
+            exit 1
+          fi
+
+      - name: Install server dependencies
+        working-directory: ./avocado-stock-server
+        run: npm ci --no-audit --no-fund
+
+      # npm >= 11.8 blocks dependency install scripts behind an allowScripts
+      # policy; older npm (10.x, bundled with Node 22 on these runners) runs
+      # them unconditionally and has no `install-scripts` command at all.
+      # Try the approve, tolerate its absence - the verify step below is the
+      # real gate.
+      - name: Approve native addon install scripts (npm 11+ only)
+        working-directory: ./avocado-stock-server
+        shell: bash
+        run: npm install-scripts approve better-sqlite3 bcrypt || echo "npm has no install-scripts policy - scripts ran during npm ci"
+
+      - name: Verify native addons load
+        working-directory: ./avocado-stock-server
+        shell: bash
+        run: |
+          cat > .native-check.cjs <<'EOF'
+          try {
+            require('better-sqlite3');
+            require('bcrypt');
+            console.log('native-ok');
+            process.exit(0);
+          } catch (e) {
+            console.error('native load failed:', e.message);
+            process.exit(1);
+          }
+          EOF
+          node .native-check.cjs || (npm rebuild better-sqlite3 bcrypt && node .native-check.cjs)
+          rm -f .native-check.cjs
+
+      - name: Build API, stage runtime, stage deps, build tray, package installer
+        working-directory: ./avocado-stock-server
+        run: node scripts/package-server.mjs
+
+      - name: Upload server installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-installer
+          path: avocado-stock-server/release-server/*.exe
+          retention-days: 30
+
+  # -----------------------------------------------------------------------
+  # GitHub Release + latest.json manifest
+  # -----------------------------------------------------------------------
+  create-release:
+    name: Create GitHub Release
+    needs: [build-windows, build-server-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Download Windows client installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-client-installer
+          path: ./release
+
+      - name: Download Windows server installer
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-server-installer
+          path: ./release-server
+
+      - name: Consolidate installers for release
+        run: |
+          mkdir -p ./release
+          mv ./release-server/*.exe ./release/ 2>/dev/null || true
+          ls -la ./release/
+
+      - name: Compute checksums and write latest.json manifest
+        shell: bash
+        run: |
+          # Use the tag name from the release tag, fallback to GITHUB_REF_NAME
+          TAG="${RELEASE_TAG:-${GITHUB_REF_NAME#v}}"
+          VERSION="${TAG}"
+
+          # Find the actual installer filenames
+          CLIENT_EXE=$(ls release/*Setup*.exe | head -1 || echo "")
+          SERVER_EXE=$(ls release/AvocadoStockServer-*.exe | head -1 || echo "")
+
+          # SHA-256 checksums
+          CLIENT_SHA=""
+          SERVER_SHA=""
+          if [ -n "$CLIENT_EXE" ]; then
+            CLIENT_SHA=$(sha256sum "$CLIENT_EXE" | awk '{print $1}')
+          fi
+          if [ -n "$SERVER_EXE" ]; then
+            SERVER_SHA=$(sha256sum "$SERVER_EXE" | awk '{print $1}')
+          fi
+
+          REPO="${GITHUB_REPOSITORY}"
+          # Use the actual release tag for the download URL
+          RELEASE_TAG_NAME="${RELEASE_TAG:-${GITHUB_REF_NAME}}"
+          BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG_NAME}"
+
+          cat > latest.json <<EOF
+          {
+            "generated_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+            "client": {
+              "version": "${VERSION}",
+              "url": "${BASE_URL}/${CLIENT_EXE##*/}",
+              "sha256": "${CLIENT_SHA}"
+            },
+            "server": {
+              "version": "${VERSION}",
+              "url": "${BASE_URL}/${SERVER_EXE##*/}",
+              "sha256": "${SERVER_SHA}"
+            }
+          }
+          EOF
+
+          echo "latest.json:"
+          cat latest.json
+
+      - name: Create tag reference for manual dispatch (required for release)
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          # Use commit SHA as tag for manual dispatch (no push needed)
+          TAG="manual-${GITHUB_SHA::8}"
+          echo "RELEASE_TAG=$TAG" >> $GITHUB_ENV
+
+      - name: Create Release
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        uses: softprops/action-gh-release@v1
+        with:
+          tag_name: ${{ env.RELEASE_TAG || github.ref_name }}
+          # Use explicit file paths to avoid duplicate glob matches
+          files: |
+            release/Avocado Stock Manager Setup *.exe
+            release/AvocadoStockServer-*-Setup.exe
+            release/latest.json
+          generate_release_notes: true
+          prerelease: ${{ github.event_name == 'workflow_dispatch' }}
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publish latest.json to master branch
+        if: startsWith(github.ref, 'refs/tags/') || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Push latest.json to the repo root on master so both the server's
+          # updateGuard and the tray app can read it without a clone.
+          REPO="${GITHUB_REPOSITORY}"
+          git config user.name  "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout master
+          cp latest.json ./latest.json
+          git add latest.json
+          git commit -m "chore: update latest.json for ${GITHUB_REF_NAME}" || true
+          git push origin master
