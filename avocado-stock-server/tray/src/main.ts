@@ -23,13 +23,21 @@ import path from 'node:path';
 import fs from 'node:fs';
 import { spawn, ChildProcess } from 'node:child_process';
 
+// In packaged app (asar), path.resolve(__dirname, '..') is inside app.asar (read-only).
+// Use %ProgramData%\avocado-stock for mutable data/logs/state when packaged, or fall back to app root in dev.
+import os from 'node:os';
+const IS_PACKAGED = app.isPackaged;
+const DATA_ROOT = IS_PACKAGED
+  ? path.join(process.env.ProgramData || process.env.ALLUSERSPROFILE || path.join(os.homedir(), 'AppData', 'Local'), 'avocado-stock')
+  : path.resolve(__dirname, '../../..');
+
 const APP_ROOT = path.resolve(__dirname, '..'); // tray/ root
-const API_ROOT = path.join(APP_ROOT, '..', 'api'); // avocado-stock-server/api/
-const RUNTIME_NODE = path.join(API_ROOT, '..', 'runtime', 'node.exe');
+const API_ROOT = IS_PACKAGED ? path.join(process.resourcesPath, 'api') : path.join(APP_ROOT, '..', 'api');
+const RUNTIME_NODE = IS_PACKAGED ? path.join(process.resourcesPath, 'runtime', 'node.exe') : path.join(API_ROOT, '..', 'runtime', 'node.exe');
 const API_MAIN = path.join(API_ROOT, 'dist', 'main.js');
-const STATE_FILE = path.join(API_ROOT, '..', 'gateway.state.json');
-const ENV_FILE = path.join(API_ROOT, '..', 'gateway.env');
-const LOG_DIR = path.join(API_ROOT, '..', 'logs');
+const STATE_FILE = path.join(DATA_ROOT, 'gateway.state.json');
+const ENV_FILE = path.join(DATA_ROOT, 'gateway.env');
+const LOG_DIR = path.join(DATA_ROOT, 'logs');
 const API_LOG = path.join(LOG_DIR, 'api.log');
 const GATEWAY_LOG = path.join(LOG_DIR, 'gateway.log');
 
@@ -257,7 +265,7 @@ function openStatusWindow(): void {
   statusWindow.on('closed', () => { statusWindow = null; });
 }
 
-// IPC: status window asks for current snapshot
+// IPC: status window asks for current snapshot & actions
 ipcMain.handle('gw-snapshot', () => ({
   running: !!apiProcess,
   pid: apiProcess?.pid ?? null,
@@ -265,6 +273,8 @@ ipcMain.handle('gw-snapshot', () => ({
   uptime: apiStartTs ? Math.round((Date.now() - apiStartTs) / 1000) : null,
   backoffMs: restartBackoff,
 }));
+ipcMain.handle('gw-open-logs', () => { void shell.openPath(LOG_DIR); });
+ipcMain.handle('gw-open-data', () => { void shell.openPath(DATA_ROOT); });
 
 // ---------------------------------------------------------------------------
 // autostart (Task Scheduler AtLogon task + HKCU Run fallback)
@@ -286,14 +296,16 @@ function isAutostartEnabled(): boolean {
 
 function setAutostart(enable: boolean): void {
   const { execFileSync } = require('node:child_process');
-  const runCmd = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${path.join(path.dirname(STATE_FILE), 'run-gateway.ps1')}"`;
+  const baseDir = IS_PACKAGED ? process.resourcesPath : path.join(API_ROOT, '..');
+  const psScript = path.join(baseDir, 'run-gateway.ps1');
+  const runCmd = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${psScript}"`;
   try {
     if (enable) {
       execFileSync(
         'powershell.exe',
         [
           '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
-          `$t=New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File "${path.join(path.dirname(STATE_FILE), 'run-gateway.ps1')}"` +
+          `$t=New-ScheduledTaskAction -Execute powershell.exe -Argument '-NoProfile -ExecutionPolicy Bypass -File "${psScript}"'` +
           `; $tr=New-ScheduledTaskTrigger -AtLogOn; $s=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew` +
           `; Register-ScheduledTask -TaskName 'AvocadoStockServer_gw_logon' -Action $t -Trigger $tr -Settings $s -ErrorAction SilentlyContinue` +
           `; if (-not (Get-ScheduledTask -TaskName 'AvocadoStockServer_gw_logon' -ErrorAction SilentlyContinue)) { Set-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Run' -Name 'AvocadoStockGateway' -Value '${runCmd}' }`,
@@ -321,8 +333,9 @@ function setAutostart(enable: boolean): void {
 // ---------------------------------------------------------------------------
 function installService(): void {
   const { execFileSync } = require('node:child_process');
-  const svcXml = path.join(API_ROOT, '..', 'AvocadoStockServer.service.xml');
-  const serviceExe = path.join(API_ROOT, '..', 'winsw.exe'); // shipped by installer
+  const baseDir = IS_PACKAGED ? process.resourcesPath : path.join(API_ROOT, '..');
+  const svcXml = path.join(baseDir, 'AvocadoStockServer.service.xml');
+  const serviceExe = path.join(baseDir, 'winsw.exe'); // shipped by installer
   try {
     execFileSync(
       serviceExe,
@@ -344,7 +357,8 @@ function installService(): void {
 
 function removeService(): void {
   const { execFileSync } = require('node:child_process');
-  const serviceExe = path.join(API_ROOT, '..', 'winsw.exe');
+  const baseDir = IS_PACKAGED ? process.resourcesPath : path.join(API_ROOT, '..');
+  const serviceExe = path.join(baseDir, 'winsw.exe');
   try {
     execFileSync(serviceExe, ['stop', 'uninstall'], { windowsHide: true, stdio: 'pipe' });
     isServiceMode = false;

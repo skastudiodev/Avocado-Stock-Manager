@@ -136,7 +136,7 @@
       await refresh();
     };
     $('btnOpenLogs').onclick = async () => {
-      await window.electron?.shell?.openPath?.('%PROGRAMDATA%\\avocado-stock\\logs');
+      await gw.openLogs();
     };
 
     refresh();

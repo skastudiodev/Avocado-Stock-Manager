@@ -8,6 +8,8 @@ const { contextBridge, ipcRenderer } = require('electron');
 contextBridge.exposeInMainWorld('gateway', {
   /** Ask main for a snapshot of the API process. */
   snapshot: () => ipcRenderer.invoke('gw-snapshot'),
+  openLogs: () => ipcRenderer.invoke('gw-open-logs'),
+  openData: () => ipcRenderer.invoke('gw-open-data'),
   /** Stream of log lines pushed by main. */
   onApiLog: (cb) => {
     const sub = (event, text) => cb(text);
