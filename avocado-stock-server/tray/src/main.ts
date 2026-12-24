@@ -25,15 +25,17 @@ import { spawn, ChildProcess } from 'node:child_process';
 
 // In packaged app (asar), path.resolve(__dirname, '..') is inside app.asar (read-only).
 // Use %ProgramData%\avocado-stock for mutable data/logs/state when packaged, or fall back to app root in dev.
+// ExtraFiles landed in $INSTDIR (parent of process.resourcesPath), so INSTALL_ROOT is path.dirname(process.resourcesPath).
 import os from 'node:os';
 const IS_PACKAGED = app.isPackaged;
+const INSTALL_ROOT = IS_PACKAGED ? path.dirname(process.resourcesPath) : path.resolve(__dirname, '../..');
 const DATA_ROOT = IS_PACKAGED
   ? path.join(process.env.ProgramData || process.env.ALLUSERSPROFILE || path.join(os.homedir(), 'AppData', 'Local'), 'avocado-stock')
-  : path.resolve(__dirname, '../../..');
+  : INSTALL_ROOT;
 
 const APP_ROOT = path.resolve(__dirname, '..'); // tray/ root
-const API_ROOT = IS_PACKAGED ? path.join(process.resourcesPath, 'api') : path.join(APP_ROOT, '..', 'api');
-const RUNTIME_NODE = IS_PACKAGED ? path.join(process.resourcesPath, 'runtime', 'node.exe') : path.join(API_ROOT, '..', 'runtime', 'node.exe');
+const API_ROOT = path.join(INSTALL_ROOT, 'api');
+const RUNTIME_NODE = path.join(INSTALL_ROOT, 'runtime', 'node.exe');
 const API_MAIN = path.join(API_ROOT, 'dist', 'main.js');
 const STATE_FILE = path.join(DATA_ROOT, 'gateway.state.json');
 const ENV_FILE = path.join(DATA_ROOT, 'gateway.env');
@@ -296,8 +298,7 @@ function isAutostartEnabled(): boolean {
 
 function setAutostart(enable: boolean): void {
   const { execFileSync } = require('node:child_process');
-  const baseDir = IS_PACKAGED ? process.resourcesPath : path.join(API_ROOT, '..');
-  const psScript = path.join(baseDir, 'run-gateway.ps1');
+  const psScript = path.join(INSTALL_ROOT, 'run-gateway.ps1');
   const runCmd = `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "${psScript}"`;
   try {
     if (enable) {
@@ -333,9 +334,8 @@ function setAutostart(enable: boolean): void {
 // ---------------------------------------------------------------------------
 function installService(): void {
   const { execFileSync } = require('node:child_process');
-  const baseDir = IS_PACKAGED ? process.resourcesPath : path.join(API_ROOT, '..');
-  const svcXml = path.join(baseDir, 'AvocadoStockServer.service.xml');
-  const serviceExe = path.join(baseDir, 'winsw.exe'); // shipped by installer
+  const svcXml = path.join(INSTALL_ROOT, 'AvocadoStockServer.service.xml');
+  const serviceExe = path.join(INSTALL_ROOT, 'winsw.exe'); // shipped by installer
   try {
     execFileSync(
       serviceExe,
@@ -357,8 +357,7 @@ function installService(): void {
 
 function removeService(): void {
   const { execFileSync } = require('node:child_process');
-  const baseDir = IS_PACKAGED ? process.resourcesPath : path.join(API_ROOT, '..');
-  const serviceExe = path.join(baseDir, 'winsw.exe');
+  const serviceExe = path.join(INSTALL_ROOT, 'winsw.exe');
   try {
     execFileSync(serviceExe, ['stop', 'uninstall'], { windowsHide: true, stdio: 'pipe' });
     isServiceMode = false;

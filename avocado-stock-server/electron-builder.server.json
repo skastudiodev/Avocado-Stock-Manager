@@ -20,6 +20,7 @@
   "extraFiles": [
     { "from": "runtime", "to": "runtime", "filter": ["**/*"] },
     { "from": "api", "to": "api", "filter": ["**/*"] },
+    { "from": "winsw.exe", "to": "winsw.exe" },
     { "from": "tray/run-gateway.ps1", "to": "run-gateway.ps1" },
     { "from": "tray/AvocadoStockServer.service.xml", "to": "AvocadoStockServer.service.xml" }
   ],

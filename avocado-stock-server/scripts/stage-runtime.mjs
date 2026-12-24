@@ -22,6 +22,8 @@ import { promisify } from 'node:util';
 
 const ROOT = path.resolve(import.meta.dirname, '..');
 const RUNTIME_DIR = path.join(ROOT, 'runtime');
+const WINSW_EXE = path.join(ROOT, 'winsw.exe');
+const WINSW_URL = 'https://github.com/winsw/winsw/releases/download/v2.12.0/WinSW-x64.exe';
 
 const NODE_VERSION = 'v22.12.0';
 const NODE_ABI = 115; // Node 22.x ABI — bump if NODE_VERSION changes.
@@ -51,8 +53,24 @@ async function extractWithTar(archivePath, destDir) {
   console.log('[stage:runtime] extracted with tar.exe (strip-components)');
 }
 
+async function stageWinsw() {
+  if (fs.existsSync(WINSW_EXE) && fs.statSync(WINSW_EXE).size > 100_000) {
+    console.log(`[stage:runtime] winsw.exe already staged at ${WINSW_EXE}`);
+    return;
+  }
+  console.log(`[stage:runtime] downloading WinSW ...`);
+  console.log(`[stage:runtime]   ${WINSW_URL}`);
+  const response = await fetch(WINSW_URL);
+  if (!response.ok || !response.body) {
+    throw new Error(`WinSW download failed: HTTP ${response.status}`);
+  }
+  await pipelineAsync(response.body, fs.createWriteStream(WINSW_EXE));
+  console.log(`[stage:runtime] downloaded ${WINSW_EXE}`);
+}
+
 async function main() {
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
+  await stageWinsw();
 
   const archivePath = path.join(ROOT, `.node-runtime-${NODE_VERSION}.${ARCHIVE_EXT}`);
 
