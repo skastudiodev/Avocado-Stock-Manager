@@ -234,11 +234,14 @@ jobs:
         run: |
           # Push latest.json to the repo root on master so both the server's
           # updateGuard and the tray app can read it without a clone.
-          REPO="${GITHUB_REPOSITORY}"
+          #
+          # latest.json is generated in the repo root by the earlier step and is
+          # NOT tracked, so `git checkout master` leaves it in place. We must
+          # NOT `cp latest.json ./latest.json` — that copies the file onto
+          # itself and fails with "are the same file".
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git checkout master
-          cp latest.json ./latest.json
           git add latest.json
           git commit -m "chore: update latest.json for ${GITHUB_REF_NAME}" || true
           git push origin master
