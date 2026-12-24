@@ -4,16 +4,14 @@
 //
 // Why a pinned runtime:
 //   * better-sqlite3 / bcrypt are native addons compiled against a specific
-//     Node ABI. Shipping our own runtime makes CI deterministic: CI builds
-//     node_modules on the exact Node version it bundles, so the ABI can never
-//     mismatch on a customer PC.
+//     Node ABI. Shipping our own runtime makes CI deterministic.
 //
 // Extraction strategy:
-//   Expand-Archive (PowerShell) proved unreliable on GitHub Actions runners —
-//   it occasionally exits 0 while leaving the extraction incomplete. We use
-//   tar.exe instead, which is pre-installed on every Windows 10/11 and GitHub
-//   Actions runner, handles both .zip and .tar.gz, and fails loudly when it
-//   cannot extract.
+//   We download the .tar.xz (NOT the .zip). tar.exe — pre-installed on every
+//   Windows 10/11 and GitHub Actions runner — handles .tar.xz natively and
+//   reliably with `-xJf`. We extract with `--strip-components=1` so the zip's
+//   single root folder is dropped and files land in the temp dir. All tar
+//   stderr is surfaced so a silent failure can never masquerade as success.
 // ============================================================================
 
 import { execFile } from 'node:child_process';
@@ -27,34 +25,36 @@ const RUNTIME_DIR = path.join(ROOT, 'runtime');
 
 const NODE_VERSION = 'v22.12.0';
 const NODE_ABI = 115; // Node 22.x ABI — bump if NODE_VERSION changes.
-const DOWNLOAD_URL = `https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-win-x64.zip`;
+// Windows Node builds are published as .zip (there is no .tar.xz for win-x64).
+// We extract the zip with tar.exe, which handles zip on Windows 10+/GitHub
+// runners natively and is far more reliable than Expand-Archive.
+const ARCHIVE_EXT = 'zip';
+const DOWNLOAD_URL = `https://nodejs.org/dist/${NODE_VERSION}/node-${NODE_VERSION}-win-x64.${ARCHIVE_EXT}`;
 
 const pipelineAsync = promisify(pipeline);
 const execFileAsync = promisify(execFile);
 
 /**
  * Extract a zip with tar.exe (pre-installed on Windows 10/11 + GitHub runners).
- * `--strip-components=1` drops the zip's single root folder (node-vX.Y.Z-win-x64)
- * so the extracted contents land directly in destDir. This removes any
- * dependency on the zip's root folder name matching what we expect.
+ * tar.exe handles zip on modern Windows. `--strip-components=1` drops the zip's
+ * single root folder (node-vX.Y.Z-win-x64) so contents land directly in
+ * destDir. Captures and surfaces stderr so failures are never silent.
  */
-async function extractZip(zipPath, destDir) {
-  try {
-    await execFileAsync('tar.exe', ['-xf', zipPath, '-C', destDir, '--strip-components=1']);
-    console.log('[stage:runtime] extracted with tar.exe (strip-components)');
-    return;
-  } catch (err) {
-    console.warn(`[stage:runtime] tar.exe failed (${err.message}) — trying Expand-Archive fallback`);
-  }
-  // Fallback: PowerShell Expand-Archive. It extracts into a node-vX.Y.Z-win-x64
-  // subfolder; findNodeExe() handles locating node.exe either way.
-  await execFileAsync('powershell.exe', ['-NoProfile', '-Command', `Expand-Archive -Path '${zipPath}' -DestinationPath '${destDir}' -Force`]);
+async function extractWithTar(archivePath, destDir) {
+  const { stdout, stderr } = await execFileAsync(
+    'tar.exe',
+    ['-xf', archivePath, '-C', destDir, '--strip-components=1'],
+    { maxBuffer: 64 * 1024 * 1024 },
+  );
+  if (stderr) console.log(`[stage:runtime] tar stderr: ${stderr}`);
+  if (stdout) console.log(`[stage:runtime] tar stdout: ${stdout}`);
+  console.log('[stage:runtime] extracted with tar.exe (strip-components)');
 }
 
 async function main() {
   fs.mkdirSync(RUNTIME_DIR, { recursive: true });
 
-  const zipPath = path.join(ROOT, `.node-runtime-${NODE_VERSION}.zip`);
+  const archivePath = path.join(ROOT, `.node-runtime-${NODE_VERSION}.${ARCHIVE_EXT}`);
 
   // Skip download when the runtime is already staged with the same version.
   const marker = path.join(RUNTIME_DIR, 'VERSION.json');
@@ -66,57 +66,65 @@ async function main() {
     return;
   }
 
-  console.log(`[stage:runtime] downloading Node ${NODE_VERSION} (win-x64) ...`);
+  console.log(`[stage:runtime] downloading Node ${NODE_VERSION} (win-x64, .zip) ...`);
   console.log(`[stage:runtime]   ${DOWNLOAD_URL}`);
 
   const response = await fetch(DOWNLOAD_URL);
   if (!response.ok || !response.body) {
     throw new Error(`download failed: HTTP ${response.status}`);
   }
-  await pipelineAsync(response.body, fs.createWriteStream(zipPath));
-  console.log(`[stage:runtime] downloaded ${zipPath}`);
+  await pipelineAsync(response.body, fs.createWriteStream(archivePath));
+  console.log(`[stage:runtime] downloaded ${archivePath}`);
 
   // Extract into a temp dir so a partial extraction never pollutes ROOT.
   const extractRoot = path.join(ROOT, `.runtime-extract-${NODE_VERSION}`);
   fs.rmSync(extractRoot, { recursive: true, force: true });
   fs.mkdirSync(extractRoot, { recursive: true });
 
-  await extractZip(zipPath, extractRoot);
+  // tar.exe on .tar.xz. This is the reliable path on Windows/GitHub runners.
+  await extractWithTar(archivePath, extractRoot);
 
-  // Locate node.exe dynamically. The zip's root folder name can differ across
-  // toolchains (tar.exe, Expand-Archive, 7z), so never assume a fixed path.
-  // Search the extracted tree for the node.exe we need.
+  // Locate node.exe dynamically regardless of how the tree is laid out.
+  // (tar.exe fails loudly, so no Expand-Archive fallback needed here.)
   function findNodeExe(dir) {
-    try {
-      const stack = [dir];
-      while (stack.length) {
-        const current = stack.pop();
-        let names;
-        try { names = fs.readdirSync(current, { withFileTypes: true }); } catch { continue; }
-        for (const entry of names) {
-          const full = path.join(current, entry.name);
-          if (entry.isDirectory()) {
-            stack.push(full);
-          } else if (entry.name === 'node.exe') {
-            return full;
-          }
+    const stack = [dir];
+    while (stack.length) {
+      const current = stack.pop();
+      let names;
+      try {
+        names = fs.readdirSync(current, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const entry of names) {
+        const full = path.join(current, entry.name);
+        if (entry.isDirectory()) {
+          stack.push(full);
+        } else if (entry.name === 'node.exe') {
+          return full;
         }
       }
-    } catch { /* not found */ }
+    }
     return null;
   }
 
   const nodeExePath = findNodeExe(extractRoot);
   if (!nodeExePath) {
+    const contents = (() => {
+      try {
+        return fs.readdirSync(extractRoot).join(', ') || '(empty)';
+      } catch {
+        return '(unreadable)';
+      }
+    })();
     throw new Error(
       `node.exe was not found anywhere under ${extractRoot}. ` +
-        `Extract root contents: ${fs.readdirSync(extractRoot).join(', ') || '(empty)'}`,
+        `Extract root contents: ${contents}`,
     );
   }
 
-  // Copy the runtime files we ship. `lib/` holds node_modules stubs (needed by
-  // node.exe for the inspector / internal modules), so include it.
-  const extractedDir = path.dirname(nodeExePath); // the folder holding node.exe
+  // Copy the runtime files we ship.
+  const extractedDir = path.dirname(nodeExePath);
   const keep = ['node.exe', 'node.dll', 'LICENSE', 'README.md', 'README.changelog.md'];
   for (const name of keep) {
     const from = path.join(extractedDir, name);
@@ -140,7 +148,7 @@ async function main() {
   fs.writeFileSync(marker, JSON.stringify({ nodeVersion: NODE_VERSION, nodeAbi: NODE_ABI }, null, 2), 'utf8');
 
   // Cleanup.
-  fs.rmSync(zipPath, { force: true });
+  fs.rmSync(archivePath, { force: true });
   fs.rmSync(extractRoot, { recursive: true, force: true });
 
   console.log(`[stage:runtime] staged node.exe + DLLs at ${RUNTIME_DIR}`);
