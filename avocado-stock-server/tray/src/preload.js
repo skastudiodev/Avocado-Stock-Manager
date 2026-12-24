@@ -3,7 +3,7 @@
 // gateway process. Only the four channels the window needs are exposed.
 // ============================================================================
 
-import { contextBridge, ipcRenderer } from 'electron';
+const { contextBridge, ipcRenderer } = require('electron');
 
 contextBridge.exposeInMainWorld('gateway', {
   /** Ask main for a snapshot of the API process. */

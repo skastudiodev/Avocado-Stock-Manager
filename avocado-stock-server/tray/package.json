@@ -7,7 +7,7 @@
   "license": "MIT",
   "private": true,
   "main": "dist/main.js",
-  "type": "module",
+  "type": "commonjs",
   "scripts": {
     "dev": "tsx src/main.ts",
     "start": "node dist/main.js",

@@ -92,6 +92,14 @@ for (const asset of ['preload.js', 'status.html']) {
 }
 console.log('[package-server] tray assets copied: preload.js, status.html');
 
+// The tray main process is CommonJS (uses __dirname/require), but the packaged
+// app resolves the nearest package.json up to the root avocado-stock-server
+// package.json, which is "type": "module". Ship a tray/dist/package.json marker
+// so the packed tray/dist/*.js files are treated as CommonJS at runtime.
+const trayDistPkg = path.join(ROOT, 'tray', 'dist', 'package.json');
+fs.writeFileSync(trayDistPkg, JSON.stringify({ type: 'commonjs' }, null, 2) + '\n', 'utf8');
+console.log('[package-server] tray/dist/package.json written (type: commonjs)');
+
 // ------------------------------------------------------------- 8. packaging ---
 step(8, 'electron-builder -> release-server/AvocadoStockServer-*-Setup.exe');
 run('npx electron-builder --config electron-builder.server.json --win --x64');
