@@ -24,7 +24,7 @@ export interface TransferNotePDFData extends TransferNote {
 }
 
 /** Formats line quantity in its actual transfer unit (Boxes / Crates / Pcs). */
-function formatLineUnitQty(pcs: number, line: Pick<TransferNoteLine, 'count_code' | 'pack_type'>): {
+function formatLineUnitQty(sentPcs: number, receivedPcs: number | null, line: Pick<TransferNoteLine, 'count_code' | 'pack_type'>): {
   qtyFormatted: string
   unitLabel: string
   pcsTotal: string
@@ -32,27 +32,27 @@ function formatLineUnitQty(pcs: number, line: Pick<TransferNoteLine, 'count_code
   const countNum = parseCount(line.count_code)
 
   if (line.pack_type === 'BOX_4KG') {
-    const boxes = countNum ? Math.round(pcs / countNum) : Math.round(pcs / 17)
+    const boxes = countNum ? Math.round(sentPcs / countNum) : Math.round(sentPcs / 17)
     return {
       qtyFormatted: `${boxes} Box${boxes === 1 ? '' : 'es'}`,
       unitLabel: '4kg Box',
-      pcsTotal: `(${fmtPcs(pcs)} pcs)`,
+      pcsTotal: `(${fmtPcs(sentPcs)} pcs)`,
     }
   }
 
   if (line.pack_type === 'CRATE_10KG') {
     const per = countNum ? countNum * 2.5 : 42.5
-    const crates = Math.round(pcs / per)
+    const crates = Math.round(sentPcs / per)
     return {
       qtyFormatted: `${crates} Crate${crates === 1 ? '' : 's'}`,
       unitLabel: '10kg Crate',
-      pcsTotal: `(${fmtPcs(pcs)} pcs)`,
+      pcsTotal: `(${fmtPcs(sentPcs)} pcs)`,
     }
   }
 
   // LOOSE_KG or REPACK_MIX — transferred directly in pcs
   return {
-    qtyFormatted: `${fmtPcs(pcs)} Pcs`,
+    qtyFormatted: `${fmtPcs(sentPcs)} Pcs`,
     unitLabel: 'Loose Pcs',
     pcsTotal: '',
   }
@@ -66,35 +66,33 @@ const STATUS_LABEL: Record<string, string> = {
   CANCELLED: 'CANCELLED',
 }
 
+const DISPOSITION_LABEL: Record<string, string> = {
+  RETURNED_TO_ORIGIN: 'Returned to origin',
+  DAMAGE_IN_TRANSIT: 'Damaged in transit',
+}
+
 /** Builds a printable HTML document for the Transfer Note. */
 export function generateTransferNoteHTML(note: TransferNotePDFData): string {
   const confirmed = note.received_at != null && note.status !== 'IN_TRANSIT'
 
   const linesHtml = note.lines
     .map((l, i) => {
-      const u = formatLineUnitQty(l.sent_pcs, l)
-
-      const receivedCell = confirmed
-        ? (() => {
-            const r = formatLineUnitQty(l.received_pcs ?? 0, l)
-            return `<b>${r.qtyFormatted}</b> <span style="font-size:11px;color:#64748b">${r.pcsTotal}</span>`
-          })()
-        : `<span style="color:#94a3b8">[ &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp; ]</span>`
+      const sent = formatLineUnitQty(l.sent_pcs, null, l)
+      const received = confirmed
+        ? formatLineUnitQty(l.received_pcs ?? 0, l.received_pcs ?? 0, l)
+        : { qtyFormatted: '[ &nbsp; &nbsp; &nbsp; &nbsp; ]', unitLabel: '', pcsTotal: '' }
 
       const shortQty = l.sent_pcs - (l.received_pcs ?? 0)
       const settled = (l.returned_pcs ?? 0) + (l.damaged_pcs ?? 0)
-      let shortCell: string
-      if (!confirmed) {
-        shortCell = `<span style="color:#94a3b8">[ &nbsp; ]</span>`
-      } else if (shortQty <= 0) {
-        shortCell = `<span style="color:#15803d">OK ✓</span>`
-      } else {
-        const parts: string[] = []
-        if ((l.returned_pcs ?? 0) > 0) parts.push(`${fmtPcs(l.returned_pcs)} pcs returned`)
-        if ((l.damaged_pcs ?? 0) > 0) parts.push(`${fmtPcs(l.damaged_pcs)} pcs damaged`)
-        if (settled < shortQty) parts.push(`<b>${fmtPcs(shortQty - settled)} pcs ON HOLD</b>`)
-        shortCell = `<span style="color:#b45309;font-weight:700">${fmtPcs(shortQty)} pcs short</span><br><span style="font-size:10px;font-weight:600;color:#475569">${parts.join(' · ')}</span>`
-      }
+      const shortCell = confirmed
+        ? shortQty <= 0
+          ? `<b style="color:#15803d">OK ✓</b>`
+          : `<span style="color:#b45309;font-weight:700">${fmtPcs(shortQty)} pcs short</span><br><span style="font-size:10px;font-weight:600;color:#475569">${
+            (l.returned_pcs ?? 0) > 0 ? `${fmtPcs(l.returned_pcs)} pcs returned` : ''
+          }${(l.returned_pcs ?? 0) > 0 && (l.damaged_pcs ?? 0) > 0 ? ' · ' : ''}${
+            (l.damaged_pcs ?? 0) > 0 ? `${fmtPcs(l.damaged_pcs)} pcs damaged` : ''
+          }${settled < shortQty ? `<br><b>${fmtPcs(shortQty - settled)} pcs ON HOLD</b>` : ''}`
+        : `<span style="color:#94a3b8">[ &nbsp; ]</span>`
 
       return `
         <tr>
@@ -102,9 +100,9 @@ export function generateTransferNoteHTML(note: TransferNotePDFData): string {
           <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px; font-weight: 600;">${l.brand_name ?? '—'}</td>
           <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px; font-family: monospace;">${l.container_code ?? '—'}</td>
           <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px; font-weight: 600;">${l.count_code}</td>
-          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px;">${u.unitLabel}</td>
-          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 14px; font-weight: 700; text-align: right;">${u.qtyFormatted} <span style="font-size: 11px; font-weight: normal; color: #64748b;">${u.pcsTotal}</span></td>
-          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px; text-align: center;">${receivedCell}</td>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px;">${sent.unitLabel}</td>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 14px; font-weight: 700; text-align: right;">${sent.qtyFormatted} <span style="font-size: 11px; font-weight: normal; color: #64748b;">${sent.pcsTotal}</span></td>
+          <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 13px; text-align: center;">${received.qtyFormatted} <span style="font-size: 11px; font-weight: normal; color: #64748b;">${received.pcsTotal}</span></td>
           <td style="padding: 8px 12px; border-bottom: 1px solid #e2e8f0; font-size: 12px; text-align: center;">${shortCell}</td>
         </tr>
       `
@@ -114,6 +112,8 @@ export function generateTransferNoteHTML(note: TransferNotePDFData): string {
   const totalSent = note.lines.reduce((s, l) => s + l.sent_pcs, 0)
   const totalReceived = note.lines.reduce((s, l) => s + (l.received_pcs ?? 0), 0)
   const totalHold = note.lines.reduce((s, l) => s + (l.hold_pcs ?? 0), 0)
+  const totalReturned = note.lines.reduce((s, l) => s + (l.returned_pcs ?? 0), 0)
+  const totalDamaged = note.lines.reduce((s, l) => s + (l.damaged_pcs ?? 0), 0)
 
   return `
 <!DOCTYPE html>

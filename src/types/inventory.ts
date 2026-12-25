@@ -487,9 +487,10 @@ export interface TransferNoteLine {
   received_pcs: number | null
   pack_qty: number | null
   hold_pcs: number
-  disposition: TransferHoldDisposition | null
-  disposition_at: string | null
-  disposition_notes: string | null
+  returned_pcs: number
+  damaged_pcs: number
+  settled_at: string | null
+  settlement_notes: string | null
   brand_name?: string
   container_code?: string
 }
