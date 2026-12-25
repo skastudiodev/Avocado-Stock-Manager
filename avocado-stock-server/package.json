@@ -1,7 +1,8 @@
 {
   "name": "avocado-stock-server",
   "productName": "Avocado Stock Server",
-  "version": "1.0.2",
+  "version": "1.1.0",
+  "publisher": "skastudiodev",
   "description": "Avocado Stock Manager application server: Fastify API + SQLite, runnable as a script, a supervised gateway with a system-tray icon, or a Windows service.",
   "author": "skastudiodev",
   "license": "MIT",
@@ -12,7 +13,7 @@
     "dev": "tsx src/main.ts",
     "start": "node dist/main.js",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.gateway.json",
-    "build:api": "tsc -p tsconfig.json && node scripts/copy-assets.mjs",
+    "build:api": "tsc -p tsconfig.json && node scripts/build-api.mjs",
     "build:gateway": "tsc -p tsconfig.gateway.json",
     "stage:runtime": "node scripts/stage-runtime.mjs",
     "stage:deps": "node scripts/stage-deps.mjs",
