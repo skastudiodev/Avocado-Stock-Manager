@@ -180,25 +180,29 @@ async function fetchRemoteRelease(): Promise<RemoteRelease> {
 }
 
 // ---------------------------------------------------------------------------
-// Version comparison (numeric semver tuples: 1.0.10 > 1.0.9)
+// Release tags may add a build identifier to the same app version, e.g.
+// 1.2.0-00628d30. GitHub's latest-release endpoint establishes which build is
+// newer, so a different suffix on the same numeric version is an update.
 // ---------------------------------------------------------------------------
-export function isOlderThan(current: string, latest: string): boolean {
-  const parse = (v: string): number[] =>
-    String(v)
-      .replace(/^[v=]+/, '')
-      .split(/[.-]/)
-      .map((n) => (Number.isFinite(Number(n)) ? Number(n) : 0));
+export function isNewerReleaseAvailable(current: string, latest: string): boolean {
+  const normalize = (value: string) => value.trim().replace(/^[v=]+/i, '').toLowerCase();
+  const currentVersion = normalize(current);
+  const latestVersion = normalize(latest);
+  const parseCore = (value: string): number[] | null => {
+    const match = value.match(/^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/);
+    if (!match) return null;
+    return match.slice(1, 4).map(Number);
+  };
+  const currentCore = parseCore(currentVersion);
+  const latestCore = parseCore(latestVersion);
+  if (!currentCore || !latestCore) return false;
 
-  const a = parse(current);
-  const b = parse(latest);
-  const len = Math.max(a.length, b.length);
-
-  for (let i = 0; i < len; i++) {
-    const x = a[i] ?? 0;
-    const y = b[i] ?? 0;
-    if (x !== y) return x < y;
+  for (let index = 0; index < currentCore.length; index++) {
+    if (currentCore[index] !== latestCore[index]) {
+      return currentCore[index] < latestCore[index];
+    }
   }
-  return false;
+  return currentVersion !== latestVersion;
 }
 
 // ---------------------------------------------------------------------------
@@ -232,7 +236,7 @@ async function refresh(): Promise<VersionStatus> {
   status.releaseUrl = release.releaseUrl;
   status.checkedAt = new Date().toISOString();
   status.lastError = error;
-  status.updateAvailable = serverVersion !== null && isOlderThan(status.current, serverVersion);
+  status.updateAvailable = serverVersion !== null && isNewerReleaseAvailable(status.current, serverVersion);
 
   if (status.updateAvailable) {
     console.warn(

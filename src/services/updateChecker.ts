@@ -14,16 +14,24 @@ export interface UpdateInfo {
   checkError: string | null
 }
 
-function isOlder(current: string, latest: string): boolean {
-  const parse = (value: string) => value.replace(/^[v=]+/, '').split(/[.-]/).map(Number)
-  const a = parse(current)
-  const b = parse(latest)
-  for (let index = 0; index < Math.max(a.length, b.length); index++) {
-    const currentPart = Number.isFinite(a[index]) ? a[index] : 0
-    const latestPart = Number.isFinite(b[index]) ? b[index] : 0
-    if (currentPart !== latestPart) return currentPart < latestPart
+export function isNewerReleaseAvailable(current: string, latest: string): boolean {
+  const normalize = (value: string) => value.trim().replace(/^[v=]+/i, '').toLowerCase()
+  const currentVersion = normalize(current)
+  const latestVersion = normalize(latest)
+  const parseCore = (value: string): number[] | null => {
+    const match = value.match(/^(\d+)\.(\d+)\.(\d+)(?:[-+].*)?$/)
+    return match ? match.slice(1, 4).map(Number) : null
   }
-  return false
+  const currentCore = parseCore(currentVersion)
+  const latestCore = parseCore(latestVersion)
+  if (!currentCore || !latestCore) return false
+
+  for (let index = 0; index < currentCore.length; index++) {
+    if (currentCore[index] !== latestCore[index]) {
+      return currentCore[index] < latestCore[index]
+    }
+  }
+  return currentVersion !== latestVersion
 }
 
 /** Read latest client/server installers from the server's cached GitHub release status. */
@@ -60,7 +68,8 @@ export async function checkForUpdate(forceRefresh = false): Promise<UpdateInfo |
     return {
       clientCurrent,
       clientLatest,
-      clientAvailable: clientLatest !== null && clientCurrent !== 'unknown' && isOlder(clientCurrent, clientLatest),
+      clientAvailable: clientLatest !== null && clientCurrent !== 'unknown' &&
+        isNewerReleaseAvailable(clientCurrent, clientLatest),
       clientDownloadUrl: status.clientDownloadUrl ?? null,
       serverCurrent: status.current,
       serverLatest,
