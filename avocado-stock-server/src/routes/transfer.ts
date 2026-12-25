@@ -63,6 +63,10 @@ function noteIdOf(req: { params: unknown }): number {
 }
 
 export async function transferRoutes(app: FastifyInstance) {
+  app.addContentTypeParser('multipart/form-data', (req, payload, done) => {
+    done(null, payload);
+  });
+
   // POST /api/transfer (single line - legacy)
   app.post('/api/transfer', {
     preHandler: [authenticate, operatorOrAdmin],
@@ -371,12 +375,12 @@ export async function transferRoutes(app: FastifyInstance) {
     const upload = multer({ storage, limits: { fileSize: 15 * 1024 * 1024 } }).single('photo');
 
     return new Promise((resolve) => {
-      upload(req as any, reply.raw as any, async (err: any) => {
+      upload(req.raw as any, reply.raw as any, async (err: any) => {
         if (err) {
           resolve(reply.code(400).send({ ok: false, error: err.message }));
           return;
         }
-        const file = (req as any).file;
+        const file = (req.raw as any).file;
         if (!file) {
           resolve(reply.code(400).send({ ok: false, error: 'No photo uploaded' }));
           return;
