@@ -258,7 +258,26 @@ export interface TransferHistoryRow {
 // Transfer Notes
 // ---------------------------------------------------------------------------
 
-export type TransferNoteStatus = 'PENDING' | 'COMPLETED' | 'DISCREPANCY'
+/**
+ * Transfer note lifecycle:
+ *   IN_TRANSIT — created; stock left the source and is awaiting the signed copy
+ *   ON_HOLD    — received short; the difference is still in transit and must be resolved
+ *   COMPLETED  — everything sent arrived and was posted at the destination
+ *   CLOSED     — received and the difference fully resolved (returned or damaged)
+ *   CANCELLED  — admin voided the note; the stock went back to the source lot
+ */
+export type TransferNoteStatus =
+  | 'IN_TRANSIT'
+  | 'ON_HOLD'
+  | 'COMPLETED'
+  | 'CLOSED'
+  | 'CANCELLED'
+
+/** How the difference left on a note was settled (a shortfall may be split across both). */
+export interface TransferSettlement {
+  returned_pcs: number
+  damaged_pcs: number
+}
 
 export interface TransferNoteLineInput {
   inventory_id: number
@@ -280,10 +299,34 @@ export interface CreateTransferNoteInput {
 export interface ConfirmTransferNoteInput {
   received_by_name: string
   movement_date: string
+  /** Tick meaning "everything arrived exactly as on the transfer note". */
+  all_ok?: boolean
+  /** Receiver's remarks written on the signed copy. */
+  received_notes?: string | null
   lines: Array<{
     inventory_id: number
     received_pcs: number
   }>
+}
+
+/** Resolve the difference left on a note: back to origin, or written off as transit damage. */
+export interface ResolveTransferHoldInput {
+  /** Per-line settlement. Lines left at 0 stay on hold. */
+  lines: Array<{
+    line_id: number
+    returned_pcs?: number
+    damaged_pcs?: number
+    notes?: string | null
+  }>
+  movement_date: string
+}
+
+/** Admin edit of a note header (vehicle, driver, date, remarks) before it is closed. */
+export interface UpdateTransferNoteInput {
+  movement_date?: string
+  notes?: string | null
+  vehicle_no?: string | null
+  driver_name?: string | null
 }
 
 export interface TransferNote {
@@ -305,6 +348,13 @@ export interface TransferNote {
   completed_by_user_id: number | null
   received_by_name: string | null
   received_at: string | null
+  received_notes: string | null
+  all_ok: number
+  hold_pcs: number
+  resolved_at: string | null
+  resolved_by_user_id: number | null
+  cancel_reason: string | null
+  voided_at: string | null
   from_branch_name?: string
   from_storage_name?: string
   to_branch_name?: string
@@ -324,6 +374,11 @@ export interface TransferNoteLine {
   sent_pcs: number
   received_pcs: number | null
   pack_qty: number | null
+  hold_pcs: number
+  returned_pcs: number
+  damaged_pcs: number
+  settled_at: string | null
+  settlement_notes: string | null
   brand_name?: string
   container_code?: string
 }

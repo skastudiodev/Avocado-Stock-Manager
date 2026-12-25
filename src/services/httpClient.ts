@@ -119,9 +119,14 @@ class HttpClient {
     // Transfer notes
     createNote: (input: any) => this.request<{ ok: true; data: any }>('/api/transfer/note', { method: 'POST', body: JSON.stringify(input) }),
     confirmNote: (input: any) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${input.note_id}/confirm`, { method: 'POST', body: JSON.stringify(input) }),
-    completeNote: (note_id: number) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}/complete`, { method: 'POST' }),
+    completeNote: (note_id: number, received_by_name?: string | null) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}/complete`, { method: 'POST', body: JSON.stringify({ received_by_name: received_by_name ?? null }) }),
+    resolveHold: (note_id: number, input: any) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}/resolve-hold`, { method: 'POST', body: JSON.stringify(input) }),
+    updateNote: (note_id: number, input: any) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}`, { method: 'PATCH', body: JSON.stringify(input) }),
+    cancelNote: (note_id: number, reason?: string | null) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}${reason ? `?reason=${encodeURIComponent(reason)}` : ''}`, { method: 'DELETE' }),
     listNotes: (filters: any = {}) => this.request<{ ok: true; data: any[] }>('/api/transfer/notes', { params: filters }),
+    notesSummary: () => this.request<{ ok: true; data: any }>('/api/transfer/notes/summary'),
     getNote: (note_id: number) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}`),
+    deletePhoto: (photo_id: number) => this.request<{ ok: true }>(`/api/transfer/note/photo/${photo_id}`, { method: 'DELETE' }),
     uploadPhoto: (note_id: number, formData: FormData) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}/photo`, {
       method: 'POST',
       body: formData,
@@ -265,8 +270,12 @@ export const legacyApi: any = {
     // Transfer notes
     createTransferNote: (input: any) => apiCall(httpClient.transfer.createNote(input)),
     confirmTransferNote: (input: any) => apiCall(httpClient.transfer.confirmNote(input)),
-    completeTransferNote: (note_id: number) => apiCall(httpClient.transfer.completeNote(note_id)),
+    completeTransferNote: (note_id: number, received_by_name?: string | null) => apiCall(httpClient.transfer.completeNote(note_id, received_by_name)),
+    resolveTransferHold: (note_id: number, input: any) => apiCall(httpClient.transfer.resolveHold(note_id, input)),
+    updateTransferNote: (note_id: number, input: any) => apiCall(httpClient.transfer.updateNote(note_id, input)),
+    cancelTransferNote: (note_id: number, reason?: string | null) => apiCall(httpClient.transfer.cancelNote(note_id, reason)),
     listTransferNotes: (filters: any = {}) => apiCall(httpClient.transfer.listNotes(filters)),
+    transferHoldSummary: () => apiCall(httpClient.transfer.notesSummary()),
     getTransferNote: (note_id: number) => apiCall(httpClient.transfer.getNote(note_id)),
     uploadTransferNotePhoto: (params: any) => {
       const { note_id, filename, content_type, size_bytes, base64 } = params;
@@ -285,6 +294,7 @@ export const legacyApi: any = {
       return apiCall(httpClient.transfer.uploadPhoto(note_id, formData));
     },
     getPhoto: (note_id: number, filename: string) => httpClient.transfer.getPhoto(note_id, filename),
+    deleteTransferNotePhoto: (photo_id: number) => apiCallNoData(httpClient.transfer.deletePhoto(photo_id)),
     sale: (input: any) => apiCall(httpClient.sales.legacy(input)),
     wastage: (input: any) => apiCall(httpClient.wastage.legacy(input)),
     inventory: (filters: any = {}) => apiCall(httpClient.stock.inventory(filters)),

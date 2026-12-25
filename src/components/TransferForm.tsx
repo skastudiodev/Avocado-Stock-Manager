@@ -1,33 +1,39 @@
 // ============================================================================
 // Branch / storage transfers — transfer-note workflow.
-//   • CREATE: pick lots, set qty in the lot's actual pack unit (Box/Crate/Loose),
-//     choose destination → generates a Transfer Note (stock goes "in transit",
-//     status PENDING).
-//   • CONFIRM: the destination branch receives, verifies, enters received qty
-//     per line (defaults to sent), uploads a photo, and confirms the note.
-//   • COMPLETE: the source operator checks the photo + qty, completes the note
-//     (posts TRANSFER_IN with the received qty). Mismatch → DISCREPANCY, gap
-//     left for manual clearing.
-//   • DETAILS: every note's lines and attached photos are viewable anytime.
+//
+//   1. CREATE  — pick lots, set qty in the lot's pack unit, choose destination.
+//                A Transfer Note is generated and the stock goes "in transit".
+//   2. PRINT   — the note (all inventory lines + a receiver signature block)
+//                can be downloaded / printed at any time and travels with the goods.
+//   3. RECEIVE — the receiver signs the copy. The operator either ticks
+//                "received correctly", or enters what actually arrived, and
+//                attaches the photo/scan of the signed copy.
+//   4. DIFFERENCE — anything short stays ON HOLD (still in transit). It is then
+//                settled per line: back to the origin, or damaged in transit.
+//   5. ADMIN   — can edit or void any note at any time (operators only within 3
+//                days, and only their own notes).
 // ============================================================================
 
 import { useEffect, useMemo, useState } from 'react'
 import { call, today } from '../lib/api'
 import {
-  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table,
+  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, StatCard, Table, TextArea,
   useAsyncAction, useReload, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
 import { fmtPcs, parseCount, fmtDec } from '../services/conversions'
 import { piecesTo4kgBoxes, piecesTo10kgCrates } from '../services/conversions'
+import { useAuth } from '../services/authStore'
 import type {
-  InventoryRow, TransferHistoryRow,
-  TransferNote, TransferNoteLine, TransferNotePhoto,
+  InventoryRow, TransferNote, TransferNoteLine, TransferNotePhoto,
+  TransferNoteStatus, TransferHoldSummary,
 } from '../types/api'
 
+type NoteDetail = TransferNote & { lines: TransferNoteLine[]; photos: TransferNotePhoto[] }
+
 /** Loads and renders a stored transfer-note photo (async URL). */
-function NotePhoto({ noteId, filename }: { noteId: number; filename: string }) {
+function NotePhoto({ noteId, filename, onRemove }: { noteId: number; filename: string; onRemove?: () => void }) {
   const [url, setUrl] = useState<string | null>(null)
   useEffect(() => {
     let alive = true
@@ -40,10 +46,25 @@ function NotePhoto({ noteId, filename }: { noteId: number; filename: string }) {
   if (!url) return <div className="h-32 w-full animate-pulse rounded-lg bg-slate-100" />
   return (
     <div className="overflow-hidden rounded-lg border border-slate-200">
-      <img src={url} alt="transfer note" className="max-h-48 w-full object-contain bg-slate-100" />
+      <img src={url} alt="transfer note" className="max-h-52 w-full object-contain bg-slate-100" />
+      {onRemove && (
+        <div className="flex items-center justify-between gap-2 border-t border-slate-200 px-2 py-1.5 text-[11px] text-slate-500">
+          <span className="truncate">{filename}</span>
+          <button className="font-semibold text-red-600 hover:underline" onClick={onRemove}>Remove</button>
+        </div>
+      )}
     </div>
   )
 }
+
+const STATUS_TONE: Record<TransferNoteStatus, 'green' | 'amber' | 'blue' | 'slate' | 'red'> = {
+  IN_TRANSIT: 'blue',
+  ON_HOLD: 'amber',
+  COMPLETED: 'green',
+  CLOSED: 'slate',
+  CANCELLED: 'red',
+}
+
 
 export default function TransferForm({
   masters,
@@ -53,12 +74,17 @@ export default function TransferForm({
   onSaved: () => void
 }) {
   const toast = useToast()
+  const isAdmin = useAuth((s) => s.user?.role === 'ADMIN')
   const { busy, run } = useAsyncAction()
+
   const { data: inventory, refresh: refreshInv } = useReload<InventoryRow[]>(
     () => call(window.api.stock.inventory({ include_zero: false })),
   )
-  const { data: transferNotes, refresh: refreshNotes } = useReload<TransferNote[]>(
+  const { data: transferNotes, refresh: refreshNotes } = useReload<NoteDetail[]>(
     () => call(window.api.stock.listTransferNotes({})),
+  )
+  const { data: holdSummary, refresh: refreshSummary } = useReload<TransferHoldSummary>(
+    () => call(window.api.stock.transferHoldSummary()),
   )
 
   // ---- source filters (for create)
@@ -77,12 +103,21 @@ export default function TransferForm({
   // ---- multi-select lots: inventoryId -> qty string ('' = full balance)
   const [selected, setSelected] = useState<Map<number, string>>(new Map())
 
-  // ---- active note detail modal
-  const [activeNote, setActiveNote] = useState<TransferNote & { lines: TransferNoteLine[]; photos: TransferNotePhoto[] } | null>(null)
-  const [confirmingNote, setConfirmingNote] = useState<TransferNote & { lines: TransferNoteLine[] } | null>(null)
+  // ---- modals
+  const [activeNote, setActiveNote] = useState<NoteDetail | null>(null)
+  const [confirmingNote, setConfirmingNote] = useState<NoteDetail | null>(null)
+  const [resolvingNote, setResolvingNote] = useState<NoteDetail | null>(null)
+  const [editingNote, setEditingNote] = useState<NoteDetail | null>(null)
+
+  // ---- receive form
+  const [allOk, setAllOk] = useState(true)
   const [receivedBy, setReceivedBy] = useState('')
+  const [receivedNotes, setReceivedNotes] = useState('')
   const [receivedQtys, setReceivedQtys] = useState<Map<number, string>>(new Map())
   const [photoData, setPhotoData] = useState<{ base64: string; name: string; type: string } | null>(null)
+
+  // ---- resolve-hold form: line_id -> { returned, damaged, notes }
+  const [holdEntries, setHoldEntries] = useState<Map<number, { returned: string; damaged: string; notes: string }>>(new Map())
 
   const destStorages = useMemo(() => storageForBranch(masters, toBranch || null), [masters, toBranch])
 
@@ -123,6 +158,57 @@ export default function TransferForm({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [toBranch])
 
+  // ---- Unit per lot: derived from pack_type. Box / Crate / pcs.
+  const PACK_UNIT: Record<string, { label: string; per: number }> = {
+    BOX_4KG: { label: '4kg boxes', per: 1 },
+    CRATE_10KG: { label: '10kg crates', per: 1 },
+    LOOSE_KG: { label: 'pcs', per: 1 },
+    REPACK_MIX: { label: 'pcs', per: 1 },
+  }
+  // For BOX_4KG/CRATE_10KG with numeric count, per = count (or count*2.5).
+  const lotUnit = (r: { pack_type: string; count_code: string }): { label: string; per: number } => {
+    if (r.pack_type === 'CRATE_10KG') {
+      const c = parseCount(r.count_code)
+      return { label: '10kg crates', per: c ? c * 2.5 : 42.5 }
+    }
+    if (r.pack_type === 'BOX_4KG') {
+      const c = parseCount(r.count_code)
+      return { label: '4kg boxes', per: c ?? 17 }
+    }
+    // LOOSE_KG / REPACK_MIX — entered directly in pcs
+    return PACK_UNIT[r.pack_type] ?? { label: 'pcs', per: 1 }
+  }
+  const lotMax = (r: InventoryRow) => Math.floor(r.qty_pcs / lotUnit(r).per)
+  /** Quantity expressed in the lot's pack unit. */
+  const inUnits = (pcs: number, line: { pack_type: string; count_code: string }) => {
+    const u = lotUnit(line)
+    return u.per === 1 ? `${fmtPcs(pcs)} pcs` : `${fmtDec(Math.round(pcs / u.per))} ${u.label}`
+  }
+
+  // Resolve effective pcs per selection ('' → full balance, capped)
+  const entries = useMemo(() => {
+    const out: Array<{ row: InventoryRow; pcs: number; valid: boolean }> = []
+    for (const [id, qtyStr] of selected) {
+      const row = (inventory ?? []).find((r) => r.id === id)
+      if (!row) continue
+      const per = lotUnit(row).per
+      const pcs = qtyStr === '' ? row.qty_pcs : Math.round((parseInt(qtyStr, 10) || 0) * per)
+      out.push({ row, pcs, valid: pcs > 0 && pcs <= row.qty_pcs })
+    }
+    return out
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, inventory])
+
+  const totalPcs = entries.reduce((s, e) => s + (e.pcs > 0 ? e.pcs : 0), 0)
+  const anyInvalid = entries.some((e) => !e.valid)
+  const canCreate = entries.length > 0 && !anyInvalid && !!toBranch && !!toStorage && !!branchId
+
+  // A note's lots must all sit in one source storage — derive it from the picks.
+  const sourceStorageId = useMemo(() => {
+    const storages = new Set(entries.map((e) => e.row.storage_location_id))
+    return storages.size === 1 ? [...storages][0] : null
+  }, [entries])
+
   function toggle(id: number, on: boolean) {
     setSelected((sel) => {
       const next = new Map(sel)
@@ -147,57 +233,28 @@ export default function TransferForm({
     })
   }
 
-  // ---- Unit per lot: derive from pack_type. Box/Crate/Loose.
-  const PACK_UNIT: Record<string, { label: string; per: number }> = {
-    BOX_4KG: { label: '4kg boxes', per: 1 },
-    CRATE_10KG: { label: '10kg crates', per: 1 },
-    LOOSE_KG: { label: 'pcs', per: 1 },
-    REPACK_MIX: { label: 'pcs', per: 1 },
+  function reloadAll() {
+    refreshInv()
+    refreshNotes()
+    refreshSummary()
+    onSaved()
   }
-  // For BOX_4KG/CRATE_10KG with numeric count, per = count (or count*2.5).
-  const lotUnit = (r: InventoryRow): { label: string; per: number } => {
-    if (r.pack_type === 'CRATE_10KG') {
-      const c = parseCount(r.count_code)
-      return { label: '10kg crates', per: c ? c * 2.5 : 42.5 }
-    }
-    if (r.pack_type === 'BOX_4KG') {
-      const c = parseCount(r.count_code)
-      return { label: '4kg boxes', per: c ?? 17 }
-    }
-    // LOOSE_KG / REPACK_MIX — entered directly in pcs
-    return PACK_UNIT[r.pack_type] ?? { label: 'pcs', per: 1 }
-  }
-  const lotMax = (r: InventoryRow) => Math.floor(r.qty_pcs / lotUnit(r).per)
-
-  // Resolve effective pcs per selection ('' → full balance, capped)
-  const entries = useMemo(() => {
-    const out: Array<{ row: InventoryRow; pcs: number; valid: boolean }> = []
-    for (const [id, qtyStr] of selected) {
-      const row = (inventory ?? []).find((r) => r.id === id)
-      if (!row) continue
-      const per = lotUnit(row).per
-      const pcs = qtyStr === '' ? row.qty_pcs : Math.round((parseInt(qtyStr, 10) || 0) * per)
-      out.push({ row, pcs, valid: pcs > 0 && pcs <= row.qty_pcs })
-    }
-    return out
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selected, inventory])
-
-  const totalPcs = entries.reduce((s, e) => s + (e.pcs > 0 ? e.pcs : 0), 0)
-  const anyInvalid = entries.some((e) => !e.valid)
-  const canCreate = entries.length > 0 && !anyInvalid && toBranch && toStorage && branchId
 
   async function createNote() {
     if (!canCreate) {
       toast('error', 'Select one or more lots, set quantities, and choose the destination.')
       return
     }
+    if (sourceStorageId == null) {
+      toast('error', 'A transfer note must draw from a single source storage location. Filter by one storage.')
+      return
+    }
     await run(async () => {
-      await call(
+      const res = await call(
         window.api.stock.createTransferNote({
           lines: entries.map((e) => ({ inventory_id: e.row.id, qty_pcs: e.pcs })),
           from_branch_id: branchId as number,
-          from_storage_location_id: (inventory ?? []).find((r) => r.id === entries[0].row.id)?.storage_location_id as number,
+          from_storage_location_id: sourceStorageId,
           to_branch_id: toBranch as number,
           to_storage_location_id: toStorage as number,
           movement_date: date,
@@ -208,31 +265,59 @@ export default function TransferForm({
       )
       setSelected(new Map())
       setNotes('')
-      refreshInv()
-      refreshNotes()
-      onSaved()
-    }, `Transfer note created — stock is now in transit.`)
+      reloadAll()
+      // Offer the printable copy straight away — it travels with the goods.
+      if (res?.note_id) {
+        const full = await call(window.api.stock.getTransferNote(res.note_id))
+        const { downloadTransferNotePDF } = await import('../services/pdfGenerator')
+        downloadTransferNotePDF(full as any)
+      }
+    }, `Transfer note created — stock is now in transit and the note is printing.`)
   }
 
-  function openNote(note: TransferNote) {
-    void call(window.api.stock.getTransferNote(note.id)).then((full) => setActiveNote(full as any))
+  async function openNote(note: TransferNote) {
+    try {
+      setActiveNote(await call(window.api.stock.getTransferNote(note.id)))
+    } catch (e) {
+      toast('error', (e as Error).message)
+    }
   }
 
-  function openConfirm(note: TransferNote) {
-    void call(window.api.stock.getTransferNote(note.id)).then((full) => {
-      setConfirmingNote(full as any)
+  async function printNote(note: TransferNote) {
+    try {
+      const full = await call(window.api.stock.getTransferNote(note.id))
+      const { downloadTransferNotePDF } = await import('../services/pdfGenerator')
+      downloadTransferNotePDF(full as any)
+    } catch (e) {
+      toast('error', (e as Error).message)
+    }
+  }
+
+  // ---- Receive modal -----------------------------------------------------
+  async function openConfirm(note: TransferNote) {
+    try {
+      const full = await call(window.api.stock.getTransferNote(note.id))
+      setConfirmingNote(full)
+      setAllOk(true)
       setReceivedBy('')
+      setReceivedNotes('')
       setPhotoData(null)
       // Pre-fill received qty = sent qty
       const map = new Map<number, string>()
-      ;(full as any).lines.forEach((l: TransferNoteLine) => map.set(l.inventory_id, String(l.sent_pcs)))
+      full.lines.forEach((l) => map.set(l.inventory_id, String(Math.round(l.sent_pcs / lotUnit(l).per))))
       setReceivedQtys(map)
-    })
+    } catch (e) {
+      toast('error', (e as Error).message)
+    }
   }
 
   function onPhotoChange(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0]
     if (!file) { setPhotoData(null); return }
+    if (!file.type.startsWith('image/')) {
+      toast('error', 'Attach an image (photo or scan of the signed transfer copy).')
+      return
+    }
     const reader = new FileReader()
     reader.onload = () => {
       const dataUrl = reader.result as string
@@ -248,25 +333,29 @@ export default function TransferForm({
       toast('error', 'Enter the name of the person who received the goods.')
       return
     }
-    // If a photo was selected but not required, still upload it after confirm.
+    if (!allOk && !photoData) {
+      toast('error', 'For a difference, attach the photo/scan of the signed transfer copy.')
+      return
+    }
+
     const lines = confirmingNote.lines.map((l) => {
-      const unit = lotUnit({ pack_type: l.pack_type, count_code: l.count_code } as any)
+      const per = lotUnit(l).per
       const qtyVal = receivedQtys.get(l.inventory_id) ?? ''
-      // If user clears input, treat as 0 received.
-      const receivedPcs = qtyVal === '' ? l.sent_pcs : Math.round((parseInt(qtyVal, 10) || 0) * unit.per)
+      const receivedPcs = qtyVal === '' ? 0 : Math.round((parseInt(qtyVal, 10) || 0) * per)
       return { inventory_id: l.inventory_id, received_pcs: receivedPcs }
     })
 
     await run(async () => {
-      await call(
+      const res = await call(
         window.api.stock.confirmTransferNote({
           note_id: confirmingNote.id,
           received_by_name: receivedBy.trim(),
           movement_date: today(),
+          all_ok: allOk,
+          received_notes: receivedNotes.trim() || null,
           lines,
         }),
       )
-      // Upload photo if provided
       if (photoData) {
         await call(
           window.api.stock.uploadTransferNotePhoto({
@@ -280,32 +369,133 @@ export default function TransferForm({
       }
       setConfirmingNote(null)
       setPhotoData(null)
-      refreshNotes()
-      refreshInv()
-      onSaved()
-    }, `Receipt confirmed for ${confirmingNote.note_no}.`)
+      reloadAll()
+      if (res?.hold_pcs && res.hold_pcs > 0) {
+        toast('info', `${fmtPcs(res.hold_pcs)} pcs are on hold — settle them as returned to origin or damaged in transit.`)
+      }
+    }, `Receipt recorded for ${confirmingNote.note_no}.`)
   }
 
+  // ---- "Received correctly" tick on a note still in transit --------------
   async function completeNote(note_id: number) {
     await run(async () => {
       await call(window.api.stock.completeTransferNote(note_id))
       setActiveNote(null)
-      refreshNotes()
-      refreshInv()
-      onSaved()
-    }, `Transfer note completed — stock posted at destination.`)
+      reloadAll()
+    }, `Transfer completed — stock posted at the destination.`)
+  }
+
+  // ---- Resolve the on-hold difference ------------------------------------
+  async function openResolve(note: TransferNote) {
+    try {
+      const full = await call(window.api.stock.getTransferNote(note.id))
+      setResolvingNote(full)
+      const map = new Map<number, { returned: string; damaged: string; notes: string }>()
+      full.lines.forEach((l) => {
+        if ((l.hold_pcs ?? 0) > 0) map.set(l.id, { returned: '', damaged: '', notes: '' })
+      })
+      setHoldEntries(map)
+    } catch (e) {
+      toast('error', (e as Error).message)
+    }
+  }
+
+  async function submitResolve() {
+    if (!resolvingNote) return
+    const lines = [...holdEntries.entries()].map(([line_id, v]) => ({
+      line_id,
+      returned_pcs: parseInt(v.returned, 10) || 0,
+      damaged_pcs: parseInt(v.damaged, 10) || 0,
+      notes: v.notes.trim() || null,
+    })).filter((l) => (l.returned_pcs || l.damaged_pcs) > 0)
+
+    if (!lines.length) {
+      toast('error', 'Enter the quantity that came back or was damaged.')
+      return
+    }
+
+    await run(async () => {
+      const res = await call(window.api.stock.resolveTransferHold(resolvingNote.id, {
+        lines,
+        movement_date: today(),
+      }))
+      const full = await call(window.api.stock.getTransferNote(resolvingNote.id))
+      setResolvingNote(full)
+      reloadAll()
+      if (res?.status === 'CLOSED') {
+        setActiveNote(full)
+        toast('success', `${resolvingNote.note_no} closed — difference fully settled.`)
+      } else {
+        toast('info', `${fmtPcs(res?.hold_pcs ?? 0)} pcs are still on hold.`)
+      }
+    }, 'Difference settled.')
+  }
+
+  // ---- Admin edit / void -------------------------------------------------
+  function openEdit(note: TransferNote) {
+    void call(window.api.stock.getTransferNote(note.id)).then((full) => {
+      setEditingNote(full)
+    })
+  }
+
+  async function submitEdit() {
+    if (!editingNote) return
+    await run(async () => {
+      await call(window.api.stock.updateTransferNote(editingNote.id, {
+        movement_date: editingNote.movement_date,
+        notes: editingNote.notes ?? null,
+        vehicle_no: editingNote.vehicle_no ?? null,
+        driver_name: editingNote.driver_name ?? null,
+      }))
+      setEditingNote(null)
+      reloadAll()
+    }, `Transfer note ${editingNote.note_no} updated.`)
+  }
+
+  async function cancelNote(note: TransferNote) {
+    if (!window.confirm(`Void transfer note ${note.note_no}?\nAll dispatched stock goes back to the source lots.`)) return
+    await run(async () => {
+      await call(window.api.stock.cancelTransferNote(note.id, 'Voided in app'))
+      setActiveNote(null)
+      reloadAll()
+    }, `${note.note_no} voided — stock returned to the source lots.`)
+  }
+
+  async function removePhoto(photo: TransferNotePhoto) {
+    if (!activeNote) return
+    await run(async () => {
+      await call(window.api.stock.deleteTransferNotePhoto(photo.id))
+      const full = await call(window.api.stock.getTransferNote(activeNote.id))
+      setActiveNote(full)
+    }, 'Photo removed.')
   }
 
   // ---- Status badge helper
-  const statusBadge = (s: string) =>
-    s === 'COMPLETED' ? <Badge tone="green">Completed</Badge>
-      : s === 'DISCREPANCY' ? <Badge tone="amber">Discrepancy</Badge>
-      : <Badge tone="blue">In transit</Badge>
+  const statusBadge = (s: TransferNoteStatus) => (
+    <Badge tone={STATUS_TONE[s] ?? 'neutral'}>
+      {s === 'IN_TRANSIT' ? 'In transit'
+        : s === 'ON_HOLD' ? 'On hold'
+        : s === 'COMPLETED' ? 'Completed'
+        : s === 'CLOSED' ? 'Closed'
+        : 'Cancelled'}
+    </Badge>
+  )
+
+  const openNotes = (transferNotes ?? []).filter((n) => n.status === 'IN_TRANSIT' || n.status === 'ON_HOLD')
 
   return (
     <div className="mx-auto max-w-6xl space-y-4">
       <h2 className="text-lg font-bold text-avocado-950">Branch & Storage Transfers</h2>
 
+      {/* ---------------- In-transit strip ---------------- */}
+      <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
+        <StatCard label="In transit notes" sub="Dispatched, not received yet" value={String(holdSummary?.in_transit_notes ?? 0)} />
+        <StatCard label="In transit pcs" sub="Not yet arrived" value={fmtPcs(holdSummary?.in_transit_pcs ?? 0)} />
+        <StatCard label="On hold notes" sub="Received with a difference" value={String(holdSummary?.on_hold_notes ?? 0)} tone={holdSummary?.on_hold_notes ? 'warn' : 'default'} />
+        <StatCard label="On hold pcs" sub="Awaiting return / damage" value={fmtPcs(holdSummary?.on_hold_pcs ?? 0)} tone={holdSummary?.on_hold_pcs ? 'warn' : 'default'} />
+      </div>
+
+      {/* ---------------- Create ---------------- */}
       <Card
         title={
           <>
@@ -420,6 +610,11 @@ export default function TransferForm({
               Select a "From branch" — the source branch for this transfer note.
             </p>
           )}
+          {branchId && sourceStorageId == null && (
+            <p className="mb-3 text-xs font-semibold text-amber-600">
+              A transfer note draws from one storage location. The selected lots sit in different storages.
+            </p>
+          )}
           <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
             <Field label="To branch" required>
               <Select value={toBranch} onChange={(e) => setToBranch(e.target.value ? Number(e.target.value) : '')}>
@@ -458,61 +653,100 @@ export default function TransferForm({
               {entries.map((e) => (
                 <div key={e.row.id}>
                   • {e.row.brand_name} · {e.row.container_code} · count {e.row.count_code} ·{' '}
-                  {lotUnit(e.row).label !== 'pcs' && (
-                    <b>{fmtPcs(Math.round(e.pcs / lotUnit(e.row).per))} {lotUnit(e.row).label}</b>
-                  )}{' '}
-                  <b>{fmtPcs(e.pcs)} pcs</b>
+                  <b>{inUnits(e.pcs, e.row)}</b>
                 </div>
               ))}
+              <div className="mt-2 text-[11px] text-slate-500">
+                The printable transfer note opens straight after saving — print it, have it signed, and attach the photo when the goods are received.
+              </div>
             </div>
             <Button onClick={createNote} disabled={!canCreate || busy}>
-              {busy ? 'Saving…' : `Create transfer note`}
+              {busy ? 'Saving…' : 'Create transfer note'}
             </Button>
           </div>
         </Card>
       )}
 
-      <Card title="Transfer notes (send / receive / complete)">
+      {/* ---------------- Open notes: in transit / on hold ---------------- */}
+      <Card title="Open transfer notes (in transit & on hold)">
+        {openNotes.length ? (
+          <Table headers={['Note', 'Date', 'From → To', 'Status', 'Sent', 'Received', 'On hold', 'Actions']}>
+            {openNotes.map((n) => {
+              const sent = n.lines.reduce((s: number, l: TransferNoteLine) => s + l.sent_pcs, 0)
+              const received = n.lines.reduce((s: number, l: TransferNoteLine) => s + (l.received_pcs ?? 0), 0)
+              return (
+                <tr key={n.id} className="hover:bg-slate-50">
+                  <td className="px-3 py-2 font-mono text-xs font-semibold text-avocado-800">{n.note_no}</td>
+                  <td className="px-3 py-2 text-xs">{n.movement_date}</td>
+                  <td className="px-3 py-2 text-xs">{n.from_branch_name} → {n.to_branch_name}</td>
+                  <td className="px-3 py-2">{statusBadge(n.status)}</td>
+                  <td className="px-3 py-2 text-xs font-semibold">{fmtPcs(sent)} pcs</td>
+                  <td className="px-3 py-2 text-xs">{n.status === 'IN_TRANSIT' ? '—' : `${fmtPcs(received)} pcs`}</td>
+                  <td className="px-3 py-2 text-xs">
+                    {n.status === 'ON_HOLD'
+                      ? <span className="font-semibold text-amber-700">{fmtPcs(n.hold_pcs ?? 0)} pcs</span>
+                      : <span className="text-slate-400">—</span>}
+                  </td>
+                  <td className="px-3 py-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <Button variant="secondary" size="sm" onClick={() => openNote(n)}>Details</Button>
+                      <Button variant="ghost" size="sm" onClick={() => printNote(n)} title="Download / print the transfer note">
+                        🖨 Note
+                      </Button>
+                      {n.status === 'IN_TRANSIT' && (
+                        <Button variant="secondary" size="sm" onClick={() => openConfirm(n)}>Receive</Button>
+                      )}
+                      {n.status === 'ON_HOLD' && (
+                        <Button variant="secondary" size="sm" onClick={() => openResolve(n)}>Settle difference</Button>
+                      )}
+                      {(isAdmin || n.status !== 'COMPLETED') && (
+                        <Button variant="ghost" size="sm" onClick={() => openEdit(n)} title="Edit date / vehicle / driver / remarks">
+                          Edit
+                        </Button>
+                      )}
+                      {(isAdmin || n.status === 'IN_TRANSIT') && (
+                        <Button variant="danger" size="sm" onClick={() => cancelNote(n)} title="Void the note and return the stock">
+                          Void
+                        </Button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              )
+            })}
+          </Table>
+        ) : (
+          <EmptyState message="No open transfer notes — create one above to send stock to another branch." />
+        )}
+      </Card>
+
+      {/* ---------------- All notes ---------------- */}
+      <Card title="All transfer notes">
         {transferNotes?.length ? (
-          <Table
-            headers={['Note', 'Date', 'From', 'To', 'Status', 'Received by', 'Actions']}
-          >
+          <Table headers={['Note', 'Date', 'From → To', 'Status', 'Received by', 'Settled', 'Actions']}>
             {transferNotes.map((n) => (
               <tr key={n.id} className="hover:bg-slate-50">
                 <td className="px-3 py-2 font-mono text-xs font-semibold text-avocado-800">{n.note_no}</td>
                 <td className="px-3 py-2 text-xs">{n.movement_date}</td>
-                <td className="px-3 py-2 text-xs">{n.from_branch_name} ({n.from_storage_name})</td>
-                <td className="px-3 py-2 text-xs">{n.to_branch_name} ({n.to_storage_name})</td>
+                <td className="px-3 py-2 text-xs">{n.from_branch_name} → {n.to_branch_name}</td>
                 <td className="px-3 py-2">{statusBadge(n.status)}</td>
                 <td className="px-3 py-2 text-xs text-slate-500">{n.received_by_name ?? '—'}</td>
+                <td className="px-3 py-2 text-xs text-slate-500">
+                  {n.status === 'CLOSED' ? (n.resolved_by_username ?? '—') : '—'}
+                </td>
                 <td className="px-3 py-2">
-                  <div className="flex items-center gap-2">
+                  <div className="flex items-center gap-1.5">
                     <Button variant="secondary" size="sm" onClick={() => openNote(n)}>Details</Button>
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => {
-                        void call(window.api.stock.getTransferNote(n.id)).then((full) => {
-                          import('../services/pdfGenerator').then(m => m.downloadTransferNotePDF(full as any))
-                        })
-                      }}
-                      title="Download Transfer Note PDF"
-                    >
-                      🖨 PDF
+                    <Button variant="ghost" size="sm" onClick={() => printNote(n)} title="Download / print this transfer note">
+                      🖨 Note
                     </Button>
-                    {n.status === 'PENDING' && (
-                      <Button variant="secondary" size="sm" onClick={() => openConfirm(n)}>Confirm receipt</Button>
-                    )}
-                    {(n.status === 'PENDING' || n.status === 'DISCREPANCY') && (
-                      <Button variant="ghost" size="sm" onClick={() => completeNote(n.id)}>Complete</Button>
-                    )}
                   </div>
                 </td>
               </tr>
             ))}
           </Table>
         ) : (
-          <EmptyState message="No transfer notes yet — create one above to send stock to another branch." />
+          <EmptyState message="No transfer notes yet." />
         )}
       </Card>
 
@@ -524,32 +758,50 @@ export default function TransferForm({
               <span>{statusBadge(activeNote.status)}</span>
               <span className="text-slate-600">{activeNote.from_branch_name} → {activeNote.to_branch_name}</span>
               <span className="text-xs text-slate-500">{activeNote.movement_date}</span>
+              {activeNote.vehicle_no && <span className="text-xs text-slate-500">🚚 {activeNote.vehicle_no}</span>}
+              {activeNote.driver_name && <span className="text-xs text-slate-500">Driver: {activeNote.driver_name}</span>}
               {activeNote.received_by_name && (
                 <span className="text-xs text-slate-500">Received by: <b>{activeNote.received_by_name}</b></span>
               )}
             </div>
 
+            {activeNote.status === 'ON_HOLD' && (
+              <div className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">
+                <b>{fmtPcs(activeNote.hold_pcs)} pcs</b> are still in transit — the difference between what was sent and what arrived.
+                Settle each line as <i>returned to origin</i> or <i>damaged in transit</i> to close this note.
+              </div>
+            )}
+
             <div>
               <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">Lines</h4>
-              <Table headers={['Brand', 'Container', 'Count', 'Pack Type', 'Sent', 'Received', 'Diff']}>
+              <Table headers={['Brand', 'Container', 'Count', 'Pack', 'Sent', 'Received', 'Difference']}>
                 {activeNote.lines.map((l) => {
                   const received = l.received_pcs ?? 0
                   const diff = l.sent_pcs - received
-                  const unit = lotUnit({ pack_type: l.pack_type, count_code: l.count_code } as any)
-                  const sentUnit = Math.round(l.sent_pcs / unit.per)
-                  const receivedUnit = Math.round(received / unit.per)
-                  const diffUnit = sentUnit - receivedUnit
-                  
                   return (
                     <tr key={l.id}>
                       <td className="px-3 py-2">{l.brand_name}</td>
                       <td className="px-3 py-2 font-mono text-xs">{l.container_code}</td>
                       <td className="px-3 py-2">{l.count_code}</td>
-                      <td className="px-3 py-2 text-xs">{unit.label}</td>
-                      <td className="px-3 py-2 font-semibold">{sentUnit} {unit.label} ({fmtPcs(l.sent_pcs)} pcs)</td>
-                      <td className="px-3 py-2 font-semibold">{receivedUnit} {unit.label} ({fmtPcs(received)} pcs)</td>
+                      <td className="px-3 py-2 text-xs">{lotUnit(l).label}</td>
+                      <td className="px-3 py-2 text-sm font-semibold">{inUnits(l.sent_pcs, l)}</td>
+                      <td className="px-3 py-2 text-sm font-semibold">
+                        {activeNote.status === 'IN_TRANSIT' ? <span className="text-slate-400">—</span> : inUnits(received, l)}
+                      </td>
                       <td className="px-3 py-2 text-xs">
-                        {diff === 0 ? <span className="text-emerald-600">—</span> : <span className="text-amber-600">short {diffUnit} {unit.label}</span>}
+                        {activeNote.status === 'IN_TRANSIT' ? (
+                          <span className="text-slate-400">in transit</span>
+                        ) : diff === 0 ? (
+                          <span className="text-emerald-600">OK ✓</span>
+                        ) : (l.returned_pcs ?? 0) > 0 || (l.damaged_pcs ?? 0) > 0 ? (
+                          <span className="text-slate-600">
+                            {(l.returned_pcs ?? 0) > 0 && `${fmtPcs(l.returned_pcs)} pcs returned`}
+                            {(l.returned_pcs ?? 0) > 0 && (l.damaged_pcs ?? 0) > 0 && ' · '}
+                            {(l.damaged_pcs ?? 0) > 0 && `${fmtPcs(l.damaged_pcs)} pcs damaged`}
+                          </span>
+                        ) : (
+                          <span className="font-semibold text-amber-700">{fmtPcs(diff)} pcs on hold</span>
+                        )}
                       </td>
                     </tr>
                   )
@@ -557,55 +809,85 @@ export default function TransferForm({
               </Table>
             </div>
 
+            {activeNote.notes && <p className="text-xs text-slate-600"><b>Dispatch notes:</b> {activeNote.notes}</p>}
+            {activeNote.received_notes && <p className="text-xs text-slate-600"><b>Receiver remarks:</b> {activeNote.received_notes}</p>}
+            {activeNote.cancel_reason && <p className="text-xs text-red-700"><b>Void reason:</b> {activeNote.cancel_reason}</p>}
+
             <div>
-              <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">Attached photos</h4>
+              <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">Signed transfer copy</h4>
               {activeNote.photos.length ? (
                 <div className="grid grid-cols-2 gap-3">
                   {activeNote.photos.map((p) => (
-                    <NotePhoto key={p.id} noteId={activeNote.id} filename={p.filename} />
+                    <NotePhoto
+                      key={p.id}
+                      noteId={activeNote.id}
+                      filename={p.filename}
+                      onRemove={isAdmin ? () => removePhoto(p) : undefined}
+                    />
                   ))}
                 </div>
               ) : (
-                <p className="text-sm text-slate-500">No photos attached.</p>
+                <p className="text-sm text-slate-500">No photo attached yet.</p>
               )}
             </div>
 
-            {activeNote.status !== 'COMPLETED' && (
-             <div className="flex justify-between">
-               <Button variant="secondary" onClick={() => {
-                 import('../services/pdfGenerator').then(m => m.downloadTransferNotePDF(activeNote as any))
-               }}>
-                 🖨 Download PDF
-               </Button>
-               <Button onClick={() => completeNote(activeNote.id)} disabled={busy}>
-                 {busy ? 'Completing…' : 'Complete transfer'}
-               </Button>
-             </div>
-           )}
+            <div className="flex flex-wrap justify-between gap-2">
+              <Button variant="secondary" onClick={() => printNote(activeNote)}>
+                🖨 Download / print note
+              </Button>
+              <div className="flex flex-wrap gap-2">
+                {activeNote.status === 'IN_TRANSIT' && (
+                  <>
+                    <Button variant="secondary" onClick={() => { setActiveNote(null); void openConfirm(activeNote); }}>
+                      Receive
+                    </Button>
+                    <Button onClick={() => completeNote(activeNote.id)} disabled={busy} title="Tick received correctly — post everything at the destination">
+                      Received correctly ✓
+                    </Button>
+                  </>
+                )}
+                {activeNote.status === 'ON_HOLD' && (
+                  <Button onClick={() => { setActiveNote(null); void openResolve(activeNote); }} disabled={busy}>
+                    Settle difference
+                  </Button>
+                )}
+              </div>
+            </div>
           </div>
         )}
       </Modal>
 
-      {/* ---------- Confirm receipt modal ---------- */}
-      <Modal open={!!confirmingNote} title={confirmingNote ? `Confirm receipt — ${confirmingNote.note_no}` : ''} onClose={() => setConfirmingNote(null)} wide>
+      {/* ---------- Receive modal ---------- */}
+      <Modal open={!!confirmingNote} title={confirmingNote ? `Receive — ${confirmingNote.note_no}` : ''} onClose={() => setConfirmingNote(null)} wide>
         {confirmingNote && (
           <div className="space-y-4">
             <p className="text-sm text-slate-600">
-              Receiving at <b>{confirmingNote.to_branch_name} ({confirmingNote.to_storage_name})</b>. Check each line,
-              set the actual quantity received (default = sent), and confirm.
+              Receiving at <b>{confirmingNote.to_branch_name} ({confirmingNote.to_storage_name})</b>.
+              Tick <b>received correctly</b> if everything matches the transfer note, otherwise enter what actually arrived —
+              the difference stays on hold until it is returned or written off.
             </p>
 
-            <Table headers={['Brand', 'Container', 'Count', 'Pack Type', 'Sent', 'Received Qty']}>
+            <label className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2 text-sm font-semibold text-emerald-800">
+              <input
+                type="checkbox"
+                checked={allOk}
+                onChange={(e) => setAllOk(e.target.checked)}
+                className="size-4 accent-avocado-600"
+              />
+              Received correctly — every line exactly as per the transfer note
+            </label>
+
+            <Table headers={['Brand', 'Container', 'Count', 'Pack', 'Sent', 'Received']}>
               {confirmingNote.lines.map((l) => {
-                const unit = lotUnit({ pack_type: l.pack_type, count_code: l.count_code } as any)
-                const sentUnit = Math.round(l.sent_pcs / unit.per)
+                const per = lotUnit(l).per
+                const sentUnit = Math.round(l.sent_pcs / per)
                 return (
                   <tr key={l.id}>
                     <td className="px-3 py-2">{l.brand_name}</td>
                     <td className="px-3 py-2 font-mono text-xs">{l.container_code}</td>
                     <td className="px-3 py-2">{l.count_code}</td>
-                    <td className="px-3 py-2 text-xs">{unit.label}</td>
-                    <td className="px-3 py-2 font-semibold">{sentUnit} {unit.label}</td>
+                    <td className="px-3 py-2 text-xs">{lotUnit(l).label}</td>
+                    <td className="px-3 py-2 font-semibold">{sentUnit} {lotUnit(l).label}</td>
                     <td className="px-3 py-2">
                       <div className="flex items-center gap-2">
                         <Input
@@ -614,10 +896,11 @@ export default function TransferForm({
                           max={sentUnit}
                           placeholder={String(sentUnit)}
                           value={receivedQtys.get(l.inventory_id) ?? ''}
+                          disabled={allOk}
                           onChange={(e) => setReceivedQtys((m) => new Map(m).set(l.inventory_id, e.target.value))}
-                          className="w-24"
+                          className="w-24 disabled:bg-slate-100"
                         />
-                        <span className="text-[11px] text-slate-500">{unit.label}</span>
+                        <span className="text-[11px] text-slate-500">{lotUnit(l).label}</span>
                       </div>
                     </td>
                   </tr>
@@ -627,18 +910,152 @@ export default function TransferForm({
 
             <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
               <Field label="Received by (name)" required>
-                <Input value={receivedBy} onChange={(e) => setReceivedBy(e.target.value)} placeholder="Person who received the goods" />
+                <Input value={receivedBy} onChange={(e) => setReceivedBy(e.target.value)} placeholder="Person who received and signed" />
               </Field>
-              <Field label="Attach received-note photo" hint="Photo of the signed note / goods (optional but recommended).">
+              <Field label="Attach the signed transfer copy" hint="Photo or scan of the signed note (required for a difference).">
                 <Input type="file" accept="image/*" onChange={onPhotoChange} />
                 {photoData && <p className="mt-1 text-xs text-emerald-600">✓ {photoData.name}</p>}
               </Field>
             </div>
 
-            <div className="flex justify-end">
+            <Field label="Receiver remarks" hint="Short / damaged remarks written on the signed copy (optional).">
+              <TextArea value={receivedNotes} onChange={(e) => setReceivedNotes(e.target.value)} placeholder="e.g. 2 crates crushed, driver informed" />
+            </Field>
+
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setConfirmingNote(null)}>Cancel</Button>
               <Button onClick={confirmNote} disabled={busy}>
-                {busy ? 'Confirming…' : 'Confirm receipt'}
+                {busy ? 'Saving…' : allOk ? 'Confirm received correctly ✓' : 'Save receipt'}
               </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* ---------- Settle the difference modal ---------- */}
+      <Modal open={!!resolvingNote} title={resolvingNote ? `Settle difference — ${resolvingNote.note_no}` : ''} onClose={() => setResolvingNote(null)} wide>
+        {resolvingNote && (
+          <div className="space-y-4">
+            <p className="text-sm text-slate-600">
+              For each short line, choose where the difference went: <b>returned to origin</b> (stock comes back to the
+              lot it left from) or <b>damaged in transit</b> (written off). Anything you leave unentered stays on hold.
+            </p>
+
+            {resolvingNote.lines.some((l) => (l.hold_pcs ?? 0) > 0) ? (
+              <Table headers={['Brand', 'Container', 'Count', 'On hold', 'Returned to origin', 'Damaged in transit', 'Remarks']}>
+                {resolvingNote.lines.map((l) => {
+                  const hold = l.hold_pcs ?? 0
+                  if (hold <= 0) {
+                    return (
+                      <tr key={l.id} className="text-slate-400">
+                        <td className="px-3 py-2">{l.brand_name}</td>
+                        <td className="px-3 py-2 font-mono text-xs">{l.container_code}</td>
+                        <td className="px-3 py-2">{l.count_code}</td>
+                        <td className="px-3 py-2 text-xs">—</td>
+                        <td className="px-3 py-2 text-xs">{(l.returned_pcs ?? 0) > 0 ? `${fmtPcs(l.returned_pcs)} pcs` : '—'}</td>
+                        <td className="px-3 py-2 text-xs">{(l.damaged_pcs ?? 0) > 0 ? `${fmtPcs(l.damaged_pcs)} pcs` : '—'}</td>
+                        <td className="px-3 py-2 text-xs">{l.settlement_notes ?? ''}</td>
+                      </tr>
+                    )
+                  }
+                  const entry = holdEntries.get(l.id) ?? { returned: '', damaged: '', notes: '' }
+                  const entered = (parseInt(entry.returned, 10) || 0) + (parseInt(entry.damaged, 10) || 0)
+                  return (
+                    <tr key={l.id}>
+                      <td className="px-3 py-2">{l.brand_name}</td>
+                      <td className="px-3 py-2 font-mono text-xs">{l.container_code}</td>
+                      <td className="px-3 py-2">{l.count_code}</td>
+                      <td className="px-3 py-2 text-sm font-semibold text-amber-700">{fmtPcs(hold)} pcs</td>
+                      <td className="px-3 py-2">
+                        <Input
+                          type="number"
+                          min="0"
+                          max={hold}
+                          value={entry.returned}
+                          onChange={(e) => setHoldEntries((m) => new Map(m).set(l.id, { ...entry, returned: e.target.value }))}
+                          className="w-24"
+                        />
+                      </td>
+                      <td className="px-3 py-2">
+                        <Input
+                          type="number"
+                          min="0"
+                          max={hold}
+                          value={entry.damaged}
+                          onChange={(e) => setHoldEntries((m) => new Map(m).set(l.id, { ...entry, damaged: e.target.value }))}
+                          className="w-24"
+                        />
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex items-center gap-1.5">
+                          <Input
+                            value={entry.notes}
+                            placeholder="optional"
+                            onChange={(e) => setHoldEntries((m) => new Map(m).set(l.id, { ...entry, notes: e.target.value }))}
+                            className="w-28"
+                          />
+                          {entered > hold && <span className="text-[10px] font-semibold text-red-600">over</span>}
+                        </div>
+                      </td>
+                    </tr>
+                  )
+                })}
+              </Table>
+            ) : (
+              <p className="text-sm text-slate-500">Nothing is on hold on this note.</p>
+            )}
+
+            <div>
+              <h4 className="mb-2 text-xs font-bold uppercase tracking-wide text-slate-500">Transfer copy on file</h4>
+              {resolvingNote.photos.length ? (
+                <div className="grid grid-cols-2 gap-3">
+                  {resolvingNote.photos.map((p) => (
+                    <NotePhoto key={p.id} noteId={resolvingNote.id} filename={p.filename} />
+                  ))}
+                </div>
+              ) : (
+                <p className="text-sm text-slate-500">No photo attached.</p>
+              )}
+            </div>
+
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setResolvingNote(null)}>Close</Button>
+              <Button onClick={submitResolve} disabled={busy}>
+                {busy ? 'Saving…' : 'Save settlement'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* ---------- Edit note modal ---------- */}
+      <Modal open={!!editingNote} title={editingNote ? `Edit transfer note ${editingNote.note_no}` : ''} onClose={() => setEditingNote(null)}>
+        {editingNote && (
+          <div className="space-y-4">
+            {!isAdmin && (
+              <p className="text-xs text-amber-700">
+                Operators can edit their own transfer notes within 3 days. An admin can edit any note at any time.
+              </p>
+            )}
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <Field label="Transfer date">
+                <Input type="date" value={editingNote.movement_date} onChange={(e) => setEditingNote({ ...editingNote, movement_date: e.target.value })} />
+              </Field>
+              <Field label="Vehicle No">
+                <Input value={editingNote.vehicle_no ?? ''} onChange={(e) => setEditingNote({ ...editingNote, vehicle_no: e.target.value })} />
+              </Field>
+              <Field label="Driver Name">
+                <Input value={editingNote.driver_name ?? ''} onChange={(e) => setEditingNote({ ...editingNote, driver_name: e.target.value })} />
+              </Field>
+            </div>
+            <Field label="Dispatch notes">
+              <TextArea value={editingNote.notes ?? ''} onChange={(e) => setEditingNote({ ...editingNote, notes: e.target.value })} />
+            </Field>
+            <div className="flex justify-between">
+              <Button variant="danger" onClick={() => { const n = editingNote; setEditingNote(null); void cancelNote(n); }} disabled={busy}>
+                Void this note
+              </Button>
+              <Button onClick={submitEdit} disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</Button>
             </div>
           </div>
         )}

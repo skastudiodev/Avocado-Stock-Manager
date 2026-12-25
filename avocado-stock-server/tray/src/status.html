@@ -4,91 +4,533 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Avocado Stock Gateway</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
-  * { box-sizing: border-box; }
-  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; margin: 0; background: #f5f5f7; color: #1a1a1a; }
-  header { background: #1a1a1a; color: #fff; padding: 16px 24px; display: flex; align-items: center; gap: 12px; }
-  header h1 { font-size: 16px; margin: 0; font-weight: 600; letter-spacing: 0.4px; text-transform: uppercase; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #22c55e; box-shadow: 0 0 0 2px rgba(34,197,94,0.2); }
-  .dot.stopped { background: #ef4444; box-shadow: 0 0 0 2px rgba(239,68,68,0.2); }
-  .dot.starting { background: #eab308; box-shadow: 0 0 0 2px rgba(234,179,8,0.2); }
-  main { padding: 24px; display: grid; grid-template-columns: 1fr 1fr; gap: 24px; }
-  @media (max-width: 700px) { main { grid-template-columns: 1fr; } }
-  .card { background: #fff; border-radius: 10px; border: 1px solid #e5e7eb; padding: 20px; }
-  .card h2 { font-size: 14px; margin: 0 0 12px; color: #6b7280; text-transform: uppercase; letter-spacing: 0.5px; }
-  .row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #f3f4f6; }
-  .row:last-child { border-bottom: none; }
-  .k { color: #6b7280; font-size: 14px; }
-  .v { font-weight: 500; font-size: 14px; }
-  .v.bad { color: #dc2626; }
-  .v.good { color: #16a34a; }
-  .v.warn { color: #ca8a04; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; }
-  .logcard { grid-column: 1 / -1; height: 300px; overflow: auto; background: #111827; color: #d1d5db; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; line-height: 1.4; border-radius: 10px; border: 1px solid #e5e7eb; padding: 12px; display: flex; flex-direction: column-reverse; }
-  .logline { white-space: pre-wrap; margin: 2px 0; }
-  .logline.api { color: #60a5fa; }
-  .logline.api-stderr { color: #fca5a5; }
-  .logline.gw { color: #a5b4fc; }
-  .controls { grid-column: 1 / -1; display: flex; gap: 10px; margin-top: 8px; }
-  button { background: #1a1a1a; color: #fff; border: none; padding: 10px 18px; border-radius: 6px; font-size: 14px; cursor: pointer; }
-  button:hover { background: #374151; }
-  button:disabled { opacity: 0.5; cursor: not-allowed; }
-  button.secondary { background: #e5e7eb; color: #111827; }
-  button.secondary:hover { background: #d1d5db; }
-  .hint { font-size: 12px; color: #6b7280; margin-top: 6px; }
+  :root {
+    --md-sys-color-primary: #1b5e20;
+    --md-sys-color-primary-container: #e8f5e9;
+    --md-sys-color-on-primary-container: #002105;
+    --md-sys-color-surface: #f8faf9;
+    --md-sys-color-surface-container: #ffffff;
+    --md-sys-color-surface-container-high: #f1f5f3;
+    --md-sys-color-on-surface: #191c1a;
+    --md-sys-color-on-surface-variant: #414942;
+    --md-sys-color-outline-variant: #e0e5e0;
+
+    --status-running-bg: #e6f4ea;
+    --status-running-fg: #137333;
+    --status-stopped-bg: #fce8e6;
+    --status-stopped-fg: #c5221f;
+    --status-starting-bg: #fef7e0;
+    --status-starting-fg: #b06000;
+
+    --radius-s: 8px;
+    --radius-m: 12px;
+    --radius-l: 16px;
+    --radius-xl: 24px;
+
+    --shadow-1: 0 1px 3px 0 rgba(0,0,0,0.06), 0 1px 2px -1px rgba(0,0,0,0.04);
+    --shadow-2: 0 4px 12px -2px rgba(0,0,0,0.08), 0 2px 6px -1px rgba(0,0,0,0.04);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    background-color: var(--md-sys-color-surface);
+    color: var(--md-sys-color-on-surface);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    user-select: none;
+  }
+
+  /* Header / Top App Bar */
+  header {
+    background: var(--md-sys-color-surface-container);
+    border-bottom: 1px solid var(--md-sys-color-outline-variant);
+    padding: 16px 24px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    box-shadow: var(--shadow-1);
+    z-index: 10;
+  }
+
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+  }
+
+  .brand-logo {
+    width: 36px;
+    height: 36px;
+    background: linear-gradient(135deg, #2e7d32, #1b5e20);
+    border-radius: var(--radius-m);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    color: white;
+    font-weight: 700;
+    font-size: 18px;
+    box-shadow: 0 2px 6px rgba(27, 94, 32, 0.3);
+  }
+
+  .brand-text h1 {
+    font-size: 16px;
+    font-weight: 700;
+    color: var(--md-sys-color-on-surface);
+    letter-spacing: -0.2px;
+  }
+
+  .brand-text p {
+    font-size: 12px;
+    color: var(--md-sys-color-on-surface-variant);
+    font-weight: 500;
+  }
+
+  /* Status Pill */
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 14px;
+    border-radius: var(--radius-xl);
+    font-size: 13px;
+    font-weight: 600;
+    transition: all 0.3s cubic-bezier(0.4, 0, 0.2, 1);
+  }
+
+  .status-pill.running {
+    background: var(--status-running-bg);
+    color: var(--status-running-fg);
+  }
+
+  .status-pill.stopped {
+    background: var(--status-stopped-bg);
+    color: var(--status-stopped-fg);
+  }
+
+  .status-pill.starting {
+    background: var(--status-starting-bg);
+    color: var(--status-starting-fg);
+  }
+
+  .status-dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: currentColor;
+    position: relative;
+  }
+
+  .status-pill.running .status-dot::after {
+    content: '';
+    position: absolute;
+    inset: -3px;
+    border-radius: 50%;
+    border: 2px solid currentColor;
+    opacity: 0.4;
+    animation: pulse 2s infinite;
+  }
+
+  @keyframes pulse {
+    0% { transform: scale(1); opacity: 0.6; }
+    100% { transform: scale(2); opacity: 0; }
+  }
+
+  /* Main Dashboard Container */
+  main {
+    flex: 1;
+    padding: 20px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    overflow-y: auto;
+  }
+
+  /* Grid Layout for Cards */
+  .metrics-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 16px;
+  }
+
+  /* Material 3 Card */
+  .card {
+    background: var(--md-sys-color-surface-container);
+    border: 1px solid var(--md-sys-color-outline-variant);
+    border-radius: var(--radius-l);
+    padding: 20px;
+    box-shadow: var(--shadow-1);
+    transition: box-shadow 0.2s ease, border-color 0.2s ease;
+  }
+
+  .card:hover {
+    box-shadow: var(--shadow-2);
+    border-color: #cbd5e1;
+  }
+
+  .card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 16px;
+  }
+
+  .card-title {
+    font-size: 13px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.6px;
+    color: var(--md-sys-color-on-surface-variant);
+  }
+
+  .card-icon {
+    width: 32px;
+    height: 32px;
+    border-radius: var(--radius-s);
+    background: var(--md-sys-color-surface-container-high);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+  }
+
+  .data-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+
+  .data-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 13px;
+    padding-bottom: 8px;
+    border-bottom: 1px dashed var(--md-sys-color-outline-variant);
+  }
+
+  .data-item:last-child {
+    border-bottom: none;
+    padding-bottom: 0;
+  }
+
+  .data-key {
+    color: var(--md-sys-color-on-surface-variant);
+    font-weight: 500;
+  }
+
+  .data-val {
+    font-weight: 600;
+    color: var(--md-sys-color-on-surface);
+  }
+
+  .data-val.mono {
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12.5px;
+    background: var(--md-sys-color-surface-container-high);
+    padding: 2px 8px;
+    border-radius: var(--radius-s);
+  }
+
+  .badge-tag {
+    display: inline-block;
+    padding: 3px 8px;
+    border-radius: var(--radius-s);
+    font-size: 11px;
+    font-weight: 700;
+    letter-spacing: 0.3px;
+  }
+
+  .badge-tag.success { background: #d1fae5; color: #065f46; }
+  .badge-tag.danger { background: #fee2e2; color: #991b1b; }
+  .badge-tag.info { background: #e0f2fe; color: #075985; }
+
+  /* Terminal Log Section */
+  .log-section {
+    flex: 1;
+    min-height: 240px;
+    background: #0f172a;
+    border-radius: var(--radius-l);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    box-shadow: var(--shadow-2);
+  }
+
+  .log-header {
+    background: #1e293b;
+    padding: 10px 16px;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    border-bottom: 1px solid #334155;
+  }
+
+  .log-title {
+    color: #94a3b8;
+    font-size: 12px;
+    font-weight: 600;
+    font-family: 'JetBrains Mono', monospace;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .log-title::before {
+    content: '';
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #38bdf8;
+  }
+
+  .log-actions {
+    display: flex;
+    gap: 8px;
+  }
+
+  .log-btn {
+    background: #334155;
+    color: #cbd5e1;
+    border: none;
+    padding: 4px 10px;
+    border-radius: var(--radius-s);
+    font-size: 11px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.2s;
+  }
+
+  .log-btn:hover { background: #475569; color: white; }
+
+  .log-body {
+    flex: 1;
+    padding: 12px 16px;
+    font-family: 'JetBrains Mono', monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    color: #e2e8f0;
+  }
+
+  .logline { white-space: pre-wrap; word-break: break-all; }
+  .logline.api { color: #38bdf8; }
+  .logline.api-stderr { color: #f87171; }
+  .logline.gw { color: #a78bfa; }
+
+  /* Footer Controls Bar */
+  .controls-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding-top: 4px;
+  }
+
+  .btn-group {
+    display: flex;
+    gap: 10px;
+  }
+
+  /* Material 3 Buttons */
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    height: 38px;
+    padding: 0 18px;
+    border-radius: var(--radius-m);
+    font-size: 13px;
+    font-weight: 600;
+    border: none;
+    cursor: pointer;
+    transition: all 0.2s ease;
+  }
+
+  .btn-primary {
+    background: var(--md-sys-color-primary);
+    color: white;
+    box-shadow: 0 1px 3px rgba(27, 94, 32, 0.3);
+  }
+
+  .btn-primary:hover {
+    background: #144e18;
+    box-shadow: 0 3px 8px rgba(27, 94, 32, 0.4);
+  }
+
+  .btn-tonal {
+    background: var(--md-sys-color-surface-container-high);
+    color: var(--md-sys-color-on-surface);
+    border: 1px solid var(--md-sys-color-outline-variant);
+  }
+
+  .btn-tonal:hover {
+    background: #e2e8f0;
+  }
+
+  .btn-outlined {
+    background: transparent;
+    color: var(--md-sys-color-primary);
+    border: 1px solid var(--md-sys-color-outline-variant);
+  }
+
+  .btn-outlined:hover {
+    background: var(--md-sys-color-primary-container);
+    border-color: transparent;
+  }
+
+  .hint-text {
+    font-size: 11.5px;
+    color: var(--md-sys-color-on-surface-variant);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
 </style>
 </head>
 <body>
+
 <header>
-  <span id="statusDot" class="dot stopped"></span>
-  <h1 id="statusTitle">Avocado Stock Gateway — starting…</h1>
+  <div class="brand">
+    <div class="brand-logo">🥑</div>
+    <div class="brand-text">
+      <h1>Avocado Stock Server</h1>
+      <p>Gateway Supervisor</p>
+    </div>
+  </div>
+  <div id="statusPill" class="status-pill stopped">
+    <span class="status-dot"></span>
+    <span id="statusPillText">STOPPED</span>
+  </div>
 </header>
+
 <main>
-  <div class="card">
-    <h2>API Process</h2>
-    <div class="row"><span class="k">Status</span><span id="statusVal" class="v bad">stopped</span></div>
-    <div class="row"><span class="k">PID</span><span id="pidVal" class="v mono">—</span></div>
-    <div class="row"><span class="k">Port</span><span id="portVal" class="v mono">3001</span></div>
-    <div class="row"><span class="k">Uptime</span><span id="uptimeVal" class="v mono">—</span></div>
-    <div class="row"><span class="k">Mode</span><span class="v mono">gateway (tray)</span></div>
+  <div class="metrics-grid">
+    <!-- Card 1: API Process -->
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">API Server</span>
+        <div class="card-icon">⚡</div>
+      </div>
+      <div class="data-list">
+        <div class="data-item">
+          <span class="data-key">Status</span>
+          <span id="statusTag" class="badge-tag danger">STOPPED</span>
+        </div>
+        <div class="data-item">
+          <span class="data-key">Process ID (PID)</span>
+          <span id="pidVal" class="data-val mono">—</span>
+        </div>
+        <div class="data-item">
+          <span class="data-key">Listening Port</span>
+          <span id="portVal" class="data-val mono">3001</span>
+        </div>
+        <div class="data-item">
+          <span class="data-key">Uptime</span>
+          <span id="uptimeVal" class="data-val mono">—</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- Card 2: Environment & Version -->
+    <div class="card">
+      <div class="card-header">
+        <span class="card-title">System & Version</span>
+        <div class="card-icon">🚀</div>
+      </div>
+      <div class="data-list">
+        <div class="data-item">
+          <span class="data-key">Installed Version</span>
+          <span id="installedVal" class="data-val mono">—</span>
+        </div>
+        <div class="data-item">
+          <span class="data-key">Latest Release</span>
+          <span id="latestVal" class="data-val mono">—</span>
+        </div>
+        <div class="data-item">
+          <span class="data-key">Update Status</span>
+          <span id="updateTag" class="badge-tag info">Checking...</span>
+        </div>
+        <div class="data-item">
+          <span class="data-key">Run Mode</span>
+          <span class="data-val mono">gateway (tray)</span>
+        </div>
+      </div>
+    </div>
   </div>
-  <div class="card">
-    <h2>Version</h2>
-    <div class="row"><span class="k">Installed</span><span id="installedVal" class="v mono">—</span></div>
-    <div class="row"><span class="k">Latest</span><span id="latestVal" class="v mono">—</span></div>
-    <div class="row"><span class="k">Update</span><span id="updateVal" class="v bad">checking…</span></div>
+
+  <!-- Terminal Live Log Section -->
+  <div class="log-section">
+    <div class="log-header">
+      <span class="log-title">LIVE PROCESS LOGS (api.log)</span>
+      <div class="log-actions">
+        <button id="btnClearLog" class="log-btn">Clear View</button>
+      </div>
+    </div>
+    <div id="apiLog" class="log-body">
+      <div class="logline gw">[system] Gateway initialized. Connecting to Fastify API...</div>
+    </div>
   </div>
-  <div class="card logcard" id="apiLog"></div>
-  <div class="controls">
-    <button id="btnRefresh">Refresh</button>
-    <button id="btnRestart" class="secondary">Restart API</button>
-    <button id="btnOpenLogs" class="secondary">Open Logs</button>
+
+  <!-- Controls Bar -->
+  <div class="controls-bar">
+    <div class="btn-group">
+      <button id="btnRefresh" class="btn btn-primary">
+        <span>↻ Refresh</span>
+      </button>
+      <button id="btnRestart" class="btn btn-tonal">
+        <span>🔄 Restart Server</span>
+      </button>
+      <button id="btnOpenLogs" class="btn btn-tonal">
+        <span>📁 Open Logs</span>
+      </button>
+      <button id="btnOpenData" class="btn btn-tonal">
+        <span>💾 Open Data</span>
+      </button>
+    </div>
+    <div class="hint-text">
+      <span>ℹ️ Storage: %ProgramData%\avocado-stock</span>
+    </div>
   </div>
-  <p class="hint">Logs stream live from the API process (api.log) and the gateway (gateway.log) in %ProgramData%\avocado-stock\logs.</p>
 </main>
+
 <script>
   (() => {
     const gw = window.gateway;
     const $ = (id) => document.getElementById(id);
-    const statusDot = $('statusDot');
-    const statusTitle = $('statusTitle');
-    const statusVal = $('statusVal');
+
+    const statusPill = $('statusPill');
+    const statusPillText = $('statusPillText');
+    const statusTag = $('statusTag');
     const pidVal = $('pidVal');
     const portVal = $('portVal');
     const uptimeVal = $('uptimeVal');
     const installedVal = $('installedVal');
     const latestVal = $('latestVal');
-    const updateVal = $('updateVal');
+    const updateTag = $('updateTag');
     const apiLog = $('apiLog');
-
-    let refreshTimer = null;
 
     function render(snapshot) {
       const running = snapshot.running;
-      statusDot.className = 'dot ' + (running ? 'good' : 'stopped');
-      statusTitle.textContent = running ? 'Avocado Stock Gateway — running' : 'Avocado Stock Gateway — stopped';
-      statusVal.textContent = running ? 'running' : 'stopped';
-      statusVal.className = running ? 'v good' : 'v bad';
+      
+      statusPill.className = 'status-pill ' + (running ? 'running' : 'stopped');
+      statusPillText.textContent = running ? 'RUNNING' : 'STOPPED';
+
+      statusTag.className = 'badge-tag ' + (running ? 'success' : 'danger');
+      statusTag.textContent = running ? 'ONLINE' : 'STOPPED';
+
       pidVal.textContent = snapshot.pid ?? '—';
       portVal.textContent = snapshot.port ?? '3001';
       uptimeVal.textContent = snapshot.uptime != null ? snapshot.uptime + ' s' : '—';
@@ -100,47 +542,59 @@
       div.textContent = text;
       apiLog.appendChild(div);
       apiLog.scrollTop = apiLog.scrollHeight;
-      // keep the log bounded
-      while (apiLog.children.length > 400) apiLog.removeChild(apiLog.firstChild);
+      
+      while (apiLog.children.length > 500) {
+        apiLog.removeChild(apiLog.firstChild);
+      }
     }
 
-    gw.onApiLog((text) => appendLog('api', text));
-    gw.onGwLog((text) => appendLog('gw', text));
-    gw.onUpdate((data) => {
-      installedVal.textContent = data.running ?? '—';
-      latestVal.textContent = data.latest ?? '—';
-      if (data.outOfDate) {
-        updateVal.textContent = 'UPDATE AVAILABLE';
-        updateVal.className = 'v bad';
-      } else if (data.outOfDate === false) {
-        updateVal.textContent = 'Up to date';
-        updateVal.className = 'v good';
-      } else {
-        updateVal.textContent = '—';
-        updateVal.className = 'v';
-      }
-    });
+    if (gw) {
+      gw.onApiLog((text) => appendLog('api', text));
+      gw.onGwLog((text) => appendLog('gw', text));
+      
+      gw.onUpdate((data) => {
+        installedVal.textContent = data.running ?? '—';
+        latestVal.textContent = data.latest ?? '—';
+        if (data.outOfDate) {
+          updateTag.textContent = 'UPDATE AVAILABLE';
+          updateTag.className = 'badge-tag danger';
+        } else if (data.outOfDate === false) {
+          updateTag.textContent = 'UP TO DATE';
+          updateTag.className = 'badge-tag success';
+        } else {
+          updateTag.textContent = '—';
+          updateTag.className = 'badge-tag info';
+        }
+      });
+    }
 
     async function refresh() {
+      if (!gw?.snapshot) return;
       try {
         const s = await gw.snapshot();
         render(s);
       } catch (e) {
-        // ignore, keep last snapshot
+        // quiet fail
       }
     }
 
     $('btnRefresh').onclick = refresh;
     $('btnRestart').onclick = async () => {
-      // Restart is handled via the tray menu for now; refresh to re-check.
-      await refresh();
+      if (gw?.restart) await gw.restart();
+      setTimeout(refresh, 1000);
     };
     $('btnOpenLogs').onclick = async () => {
-      await gw.openLogs();
+      if (gw?.openLogs) await gw.openLogs();
+    };
+    $('btnOpenData').onclick = async () => {
+      if (gw?.openData) await gw.openData();
+    };
+    $('btnClearLog').onclick = () => {
+      apiLog.innerHTML = '';
     };
 
     refresh();
-    refreshTimer = setInterval(refresh, 3000);
+    setInterval(refresh, 3000);
   })();
 </script>
 </body>

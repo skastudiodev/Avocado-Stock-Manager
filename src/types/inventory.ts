@@ -364,7 +364,23 @@ export interface StockFilters {
 // Transfer Note types (client-side mirror of server types)
 // ---------------------------------------------------------------------------
 
-export type TransferNoteStatus = 'PENDING' | 'COMPLETED' | 'DISCREPANCY'
+/**
+ * Transfer note lifecycle:
+ *   IN_TRANSIT — created; stock left the source and awaits the signed copy
+ *   ON_HOLD    — received short; the difference is still in transit
+ *   COMPLETED  — everything sent arrived and was posted at the destination
+ *   CLOSED     — received and the difference fully resolved (returned or damaged)
+ *   CANCELLED  — voided; the stock went back to the source lot
+ */
+export type TransferNoteStatus =
+  | 'IN_TRANSIT'
+  | 'ON_HOLD'
+  | 'COMPLETED'
+  | 'CLOSED'
+  | 'CANCELLED'
+
+/** How a shortfall left on a note was settled. */
+export type TransferHoldDisposition = 'RETURNED_TO_ORIGIN' | 'DAMAGE_IN_TRANSIT'
 
 export interface TransferNoteLineInput {
   inventory_id: number
@@ -386,10 +402,41 @@ export interface CreateTransferNoteInput {
 export interface ConfirmTransferNoteInput {
   received_by_name: string
   movement_date: string
+  /** Tick meaning "everything arrived exactly as written on the transfer note". */
+  all_ok?: boolean
+  /** Receiver's remarks written on the signed copy. */
+  received_notes?: string | null
   lines: Array<{
     inventory_id: number
     received_pcs: number
   }>
+}
+
+/** Resolve the shortfall left on a note: back to origin, or written off as transit damage. */
+export interface ResolveTransferHoldInput {
+  lines: Array<{
+    line_id: number
+    resolved_pcs: number
+    disposition: TransferHoldDisposition
+    notes?: string | null
+  }>
+  movement_date: string
+}
+
+/** Edit a note header (date, remarks, vehicle, driver) before it is closed. */
+export interface UpdateTransferNoteInput {
+  movement_date?: string
+  notes?: string | null
+  vehicle_no?: string | null
+  driver_name?: string | null
+}
+
+/** In-transit / on-hold totals for the transfers screen. */
+export interface TransferHoldSummary {
+  in_transit_notes: number
+  on_hold_notes: number
+  in_transit_pcs: number
+  on_hold_pcs: number
 }
 
 export interface TransferNote {
@@ -411,6 +458,15 @@ export interface TransferNote {
   completed_by_user_id: number | null
   received_by_name: string | null
   received_at: string | null
+  received_notes: string | null
+  all_ok: number
+  hold_pcs: number
+  resolved_at: string | null
+  resolved_by_user_id: number | null
+  cancel_reason: string | null
+  voided_at: string | null
+  created_by_username?: string | null
+  resolved_by_username?: string | null
   from_branch_name?: string
   from_storage_name?: string
   to_branch_name?: string
@@ -430,6 +486,10 @@ export interface TransferNoteLine {
   sent_pcs: number
   received_pcs: number | null
   pack_qty: number | null
+  hold_pcs: number
+  disposition: TransferHoldDisposition | null
+  disposition_at: string | null
+  disposition_notes: string | null
   brand_name?: string
   container_code?: string
 }

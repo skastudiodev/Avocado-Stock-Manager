@@ -248,6 +248,13 @@ CREATE TABLE IF NOT EXISTS app_settings (
 -- (sent > received on the note) for the operator to reconcile manually.
 -- ---------------------------------------------------------------------------
 
+-- Status lifecycle:
+--   IN_TRANSIT  → created; stock deducted at source, waiting for the signed copy
+--   ON_HOLD     → goods received short: the difference is still "in transit" and
+--                 must be resolved (returned to origin or written off as transit damage)
+--   COMPLETED   → everything sent was received and posted at the destination
+--   CLOSED      → received + the difference was fully resolved (returned/damaged)
+--   CANCELLED   → admin voided the note; stock went back to the source lot
 CREATE TABLE IF NOT EXISTS transfer_notes (
   id                    INTEGER PRIMARY KEY AUTOINCREMENT,
   note_no               TEXT NOT NULL UNIQUE COLLATE NOCASE,  -- 'TN-YYYYMMDD-NNN'
@@ -260,18 +267,33 @@ CREATE TABLE IF NOT EXISTS transfer_notes (
   vehicle_no            TEXT,
   driver_name           TEXT,
   receiver_name         TEXT,
-  status                TEXT NOT NULL DEFAULT 'PENDING' CHECK (status IN ('PENDING','COMPLETED','DISCREPANCY')),
+  status                TEXT NOT NULL DEFAULT 'IN_TRANSIT' CHECK (status IN ('IN_TRANSIT','ON_HOLD','COMPLETED','CLOSED','CANCELLED')),
   created_at            TEXT NOT NULL DEFAULT (datetime('now')),
   created_by_user_id    INTEGER REFERENCES users(id),
   completed_at          TEXT,
   completed_by_user_id  INTEGER REFERENCES users(id),
   received_by_name      TEXT,                                    -- who signed at destination
-  received_at           TEXT
+  received_at           TEXT,
+  received_notes        TEXT,                                    -- receiver's remarks on the signed copy
+  all_ok                INTEGER NOT NULL DEFAULT 0 CHECK (all_ok IN (0,1)), -- "received correctly" tick
+  hold_pcs              INTEGER NOT NULL DEFAULT 0,              -- pcs still in transit (unsettled)
+  resolved_at           TEXT,
+  resolved_by_user_id   INTEGER REFERENCES users(id),
+  cancel_reason         TEXT,
+  voided_at             TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tn_status ON transfer_notes(status);
 CREATE INDEX IF NOT EXISTS idx_tn_date ON transfer_notes(movement_date);
 
+-- Line lifecycle:
+--   sent_pcs      what the operator put on the note (deducted at source)
+--   received_pcs  what the destination actually received (NULL until confirmed)
+--   hold_pcs      still unresolved "in transit" (starts at sent_pcs)
+--   returned_pcs  settled by coming back to the origin lot
+--   damaged_pcs   settled by being written off as transit damage
+-- A shortfall may be split across both outcomes, so settlements are quantities,
+-- not a single label. hold_pcs reaches 0 → the note closes.
 CREATE TABLE IF NOT EXISTS transfer_note_lines (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
   note_id         INTEGER NOT NULL REFERENCES transfer_notes(id) ON DELETE CASCADE,
@@ -283,8 +305,13 @@ CREATE TABLE IF NOT EXISTS transfer_note_lines (
   from_branch_id  INTEGER NOT NULL,
   from_storage_id INTEGER NOT NULL,
   sent_pcs        INTEGER NOT NULL,
-  received_pcs    INTEGER,                    -- NULL until the note is completed
-  pack_qty        REAL
+  received_pcs    INTEGER,                    -- NULL until the destination confirms
+  pack_qty        REAL,
+  hold_pcs        INTEGER NOT NULL DEFAULT 0, -- unresolved "in transit" balance
+  returned_pcs    INTEGER NOT NULL DEFAULT 0, -- settled back at the origin lot
+  damaged_pcs     INTEGER NOT NULL DEFAULT 0, -- settled as transit damage
+  settled_at      TEXT,
+  settlement_notes TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_tnl_note ON transfer_note_lines(note_id);

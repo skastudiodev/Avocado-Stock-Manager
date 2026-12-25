@@ -1,4 +1,4 @@
-// Typed shape of the preload bridge exposed as window.api, plus renderer-side
+ // Typed shape of the preload bridge exposed as window.api, plus renderer-side
 // mirrors of main-process return types (kept structural to avoid importing
 // electron-bound modules into the renderer graph).
 import type {
@@ -8,7 +8,9 @@ import type {
   StorageLocation,
   TransferHistoryRow, TransferInput, WastageInput,
   TransferNote, TransferNoteLine, TransferNotePhoto, TransferNoteStatus,
+  TransferHoldSummary,
   CreateTransferNoteInput, ConfirmTransferNoteInput,
+  ResolveTransferHoldInput, UpdateTransferNoteInput,
 } from './inventory'
 
 export interface PartyBranchHint {
@@ -111,22 +113,31 @@ export interface StockApi {
     transfer(input: TransferInput): Promise<IpcResult<MutationAck>>
     bulkTransfer(input: BulkTransferInput): Promise<IpcResult<MutationAck>>
     transferHistory(): Promise<IpcResult<TransferHistoryRow[]>>
-    /** Create a transfer note (stock goes in transit). */
+    /** Create a transfer note (stock leaves the source and goes in transit). */
     createTransferNote(input: CreateTransferNoteInput): Promise<IpcResult<{ ok: true; note_id: number; note_no: string }>>
-    /** Destination confirms received qty per line. */
-    confirmTransferNote(input: ConfirmTransferNoteInput & { note_id: number }): Promise<IpcResult<MutationAck>>
-    /** Source operator completes the note (posts TRANSFER_IN). */
-    completeTransferNote(note_id: number): Promise<IpcResult<MutationAck>>
+    /** Destination confirms: all_ok tick, or the quantity that actually arrived. */
+    confirmTransferNote(input: ConfirmTransferNoteInput & { note_id: number }): Promise<IpcResult<MutationAck & { status?: TransferNoteStatus; received_pcs?: number; hold_pcs?: number }>>
+    /** "Received correctly" tick — posts TRANSFER_IN for everything dispatched. */
+    completeTransferNote(note_id: number, received_by_name?: string | null): Promise<IpcResult<MutationAck & { status?: TransferNoteStatus; hold_pcs?: number }>>
+    /** Settle the difference left on a note: returned to origin or damaged in transit. */
+    resolveTransferHold(note_id: number, input: ResolveTransferHoldInput): Promise<IpcResult<MutationAck & { status?: TransferNoteStatus; hold_pcs?: number; returned_pcs?: number; damaged_pcs?: number }>>
+    /** Edit a note header (owner within 3 days, admin anytime). */
+    updateTransferNote(note_id: number, input: UpdateTransferNoteInput): Promise<IpcResult<MutationAck>>
+    /** Void a note and put the stock back on the source lots. */
+    cancelTransferNote(note_id: number, reason?: string | null): Promise<IpcResult<MutationAck & { restored_pcs?: number }>>
     /** List transfer notes with optional filters. */
     listTransferNotes(filters?: {
       status?: TransferNoteStatus | null
       branch_id?: number | null
       direction?: 'from' | 'to' | null
+      open_only?: boolean
       limit?: number
-    }): Promise<IpcResult<TransferNote[]>>
+    }): Promise<IpcResult<Array<TransferNote & { lines: TransferNoteLine[]; photos: TransferNotePhoto[] }>>>
+    /** In-transit / on-hold totals. */
+    transferHoldSummary(): Promise<IpcResult<TransferHoldSummary>>
     /** Get a single transfer note with lines and photos. */
     getTransferNote(note_id: number): Promise<IpcResult<TransferNote & { lines: TransferNoteLine[]; photos: TransferNotePhoto[] }>>
-    /** Upload a photo for a transfer note. */
+    /** Upload the photo/scan of the signed transfer copy. */
     uploadTransferNotePhoto(params: {
       note_id: number
       filename: string
@@ -134,6 +145,8 @@ export interface StockApi {
       size_bytes: number
       base64: string
     }): Promise<IpcResult<{ ok: true; filename: string; size_bytes: number }>>
+    /** Remove an attached photo (admin or the uploader). */
+    deleteTransferNotePhoto(photo_id: number): Promise<IpcResult<undefined>>
     /** Full URL to fetch a stored transfer-note photo. */
     getPhoto(note_id: number, filename: string): Promise<string>
     sale(input: {
@@ -194,7 +207,9 @@ export type {
   Brand, Branch, Party, Container, CountSize, StorageLocation,
   TransferInput, BulkTransferInput, TransferLineInput, TransferHistoryRow,
   TransferNote, TransferNoteLine, TransferNotePhoto, TransferNoteStatus,
+  TransferHoldSummary,
   CreateTransferNoteInput, ConfirmTransferNoteInput,
+  ResolveTransferHoldInput, UpdateTransferNoteInput,
   PoDispatchLineInput,
   SaleInput, WastageInput, ImportInput, MasterInput,
   StockFilters, Channel, MovementType, PackType, WastageReason,

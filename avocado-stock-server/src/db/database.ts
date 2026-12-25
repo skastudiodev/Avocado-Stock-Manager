@@ -57,6 +57,174 @@ function findSchemaFile(): string {
 }
 
 /**
+ * Transfer-note workflow v2 migration.
+ *
+ * Older databases carry `status CHECK (PENDING|COMPLETED|DISCREPANCY)`. SQLite
+ * cannot relax a CHECK, so the notes table is rebuilt in place (create-new →
+ * copy with status mapping → swap) whenever the stored DDL still lacks the
+ * 'IN_TRANSIT' label. Legacy labels are mapped:
+ *   PENDING     → IN_TRANSIT  (nothing confirmed yet)
+ *   DISCREPANCY → ON_HOLD     (received short: difference still in transit)
+ *   COMPLETED   → CLOSED when a shortfall was left behind, else COMPLETED
+ *
+ * Idempotent: runs once per database.
+ */
+function migrateTransferNotesV2(db: Db): void {
+  const ddl = get<{ sql: string }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'transfer_notes'`,
+  )?.sql ?? '';
+
+  const needsRebuild = !ddl.includes('IN_TRANSIT');
+
+  if (needsRebuild) {
+    db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+
+      db.exec(`
+        CREATE TABLE transfer_notes_v2 (
+          id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+          note_no               TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          from_branch_id        INTEGER NOT NULL REFERENCES branches(id),
+          from_storage_id       INTEGER NOT NULL REFERENCES storage_locations(id),
+          to_branch_id          INTEGER NOT NULL REFERENCES branches(id),
+          to_storage_id         INTEGER NOT NULL REFERENCES storage_locations(id),
+          movement_date         TEXT NOT NULL,
+          notes                 TEXT,
+          vehicle_no            TEXT,
+          driver_name           TEXT,
+          receiver_name         TEXT,
+          status                TEXT NOT NULL DEFAULT 'IN_TRANSIT'
+                                CHECK (status IN ('IN_TRANSIT','ON_HOLD','COMPLETED','CLOSED','CANCELLED')),
+          created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+          created_by_user_id    INTEGER REFERENCES users(id),
+          completed_at          TEXT,
+          completed_by_user_id  INTEGER REFERENCES users(id),
+          received_by_name      TEXT,
+          received_at           TEXT,
+          received_notes        TEXT,
+          all_ok                INTEGER NOT NULL DEFAULT 0 CHECK (all_ok IN (0,1)),
+          hold_pcs              INTEGER NOT NULL DEFAULT 0,
+          resolved_at           TEXT,
+          resolved_by_user_id   INTEGER REFERENCES users(id),
+          cancel_reason         TEXT,
+          voided_at             TEXT
+        )
+      `);
+
+      // Copy legacy rows, mapping the old status labels onto the new lifecycle.
+      db.exec(`
+        INSERT INTO transfer_notes_v2
+          (id, note_no, from_branch_id, from_storage_id, to_branch_id, to_storage_id,
+           movement_date, notes, vehicle_no, driver_name, receiver_name, status,
+           created_at, created_by_user_id, completed_at, completed_by_user_id,
+           received_by_name, received_at)
+        SELECT
+          id, note_no, from_branch_id, from_storage_id, to_branch_id, to_storage_id,
+          movement_date, notes, vehicle_no, driver_name, receiver_name,
+          CASE
+            WHEN status = 'COMPLETED' THEN
+              CASE WHEN EXISTS (
+                SELECT 1 FROM transfer_note_lines tnl
+                 WHERE tnl.note_id = transfer_notes.id
+                   AND IFNULL(tnl.received_pcs, 0) < tnl.sent_pcs
+              ) THEN 'CLOSED' ELSE 'COMPLETED' END
+            WHEN status = 'DISCREPANCY' THEN 'ON_HOLD'
+            ELSE 'IN_TRANSIT'
+          END,
+          created_at, created_by_user_id, completed_at, completed_by_user_id,
+          received_by_name, received_at
+        FROM transfer_notes
+      `);
+
+      db.exec(`DROP TABLE transfer_notes`);
+      db.exec(`ALTER TABLE transfer_notes_v2 RENAME TO transfer_notes`);
+
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_tn_status ON transfer_notes(status)`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_tn_date ON transfer_notes(movement_date)`);
+
+      db.exec('COMMIT');
+      console.log('[DB] transfer_notes rebuilt for the in-transit / on-hold workflow');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      console.error('[DB] transfer_notes v2 rebuild failed:', (err as Error)?.message);
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  // Line-level hold + settlement columns (transfer_note_lines has no CHECK to relax,
+  // so plain ALTERs are enough here).
+  const tnlCols = new Set(
+    db.prepare(`PRAGMA table_info(transfer_note_lines)`).all().map((c: any) => c.name),
+  );
+  if (!tnlCols.has('hold_pcs')) {
+    db.exec(`ALTER TABLE transfer_note_lines ADD COLUMN hold_pcs INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!tnlCols.has('returned_pcs')) {
+    db.exec(`ALTER TABLE transfer_note_lines ADD COLUMN returned_pcs INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!tnlCols.has('damaged_pcs')) {
+    db.exec(`ALTER TABLE transfer_note_lines ADD COLUMN damaged_pcs INTEGER NOT NULL DEFAULT 0`);
+  }
+  if (!tnlCols.has('settled_at')) {
+    db.exec(`ALTER TABLE transfer_note_lines ADD COLUMN settled_at TEXT`);
+  }
+  if (!tnlCols.has('settlement_notes')) {
+    db.exec(`ALTER TABLE transfer_note_lines ADD COLUMN settlement_notes TEXT`);
+  }
+  // Pre-settlement-column builds recorded a single disposition per line. That model
+  // always settled the whole shortfall, so fold it into the settlement quantities.
+  if (tnlCols.has('disposition')) {
+    try {
+      db.exec(
+        `UPDATE transfer_note_lines
+            SET returned_pcs = CASE WHEN disposition = 'RETURNED_TO_ORIGIN'
+                                    THEN sent_pcs - IFNULL(received_pcs, 0) ELSE 0 END,
+                damaged_pcs  = CASE WHEN disposition = 'DAMAGE_IN_TRANSIT'
+                                    THEN sent_pcs - IFNULL(received_pcs, 0) ELSE 0 END,
+                hold_pcs     = CASE WHEN disposition IS NOT NULL THEN 0 ELSE hold_pcs END,
+                settled_at   = disposition_at,
+                settlement_notes = disposition_notes
+          WHERE disposition IS NOT NULL`,
+      );
+    } catch (err) {
+      // eslint-disable-next-line no-console
+      console.warn('[DB] transfer disposition backfill skipped:', (err as Error)?.message);
+    }
+  }
+
+  // Backfill the unsettled "in transit" quantity for confirmed-but-unresolved notes.
+  try {
+    db.exec(
+      `UPDATE transfer_note_lines
+          SET hold_pcs = sent_pcs - IFNULL(received_pcs, 0)
+        WHERE received_pcs IS NOT NULL
+          AND hold_pcs = 0 AND returned_pcs = 0 AND damaged_pcs = 0`,
+    );
+    db.exec(
+      `UPDATE transfer_notes
+          SET hold_pcs = (SELECT IFNULL(SUM(tnl.hold_pcs), 0)
+                            FROM transfer_note_lines tnl
+                           WHERE tnl.note_id = transfer_notes.id)
+        WHERE status IN ('IN_TRANSIT','ON_HOLD')`,
+    );
+    // A confirmed note with a shortfall is on hold; one with nothing short keeps its status.
+    db.exec(
+      `UPDATE transfer_notes
+          SET status = CASE WHEN hold_pcs > 0 THEN 'ON_HOLD' ELSE status END
+        WHERE status = 'IN_TRANSIT'
+          AND received_at IS NOT NULL`,
+    );
+  } catch (err) {
+    // Never block startup on the backfill.
+    // eslint-disable-next-line no-console
+    console.warn('[DB] transfer-note hold backfill skipped:', (err as Error)?.message);
+  }
+}
+
+/**
  * Open (and if needed create) the database.
  * @param dbPath Full path to the SQLite file (from config)
  */
@@ -96,6 +264,8 @@ export function openDatabase(dbPath: string): Db {
   if (!tnCols.has('receiver_name')) {
     db.exec(`ALTER TABLE transfer_notes ADD COLUMN receiver_name TEXT`);
   }
+  // Transfer-note workflow v2: in-transit / on-hold lifecycle.
+  migrateTransferNotesV2(db);
 
   const movCols = new Set(
     db.prepare(`PRAGMA table_info(stock_movements)`).all().map((c: any) => c.name),

@@ -275,6 +275,7 @@ ipcMain.handle('gw-snapshot', () => ({
   uptime: apiStartTs ? Math.round((Date.now() - apiStartTs) / 1000) : null,
   backoffMs: restartBackoff,
 }));
+ipcMain.handle('gw-restart', () => { restartApi(); });
 ipcMain.handle('gw-open-logs', () => { void shell.openPath(LOG_DIR); });
 ipcMain.handle('gw-open-data', () => { void shell.openPath(DATA_ROOT); });
 
