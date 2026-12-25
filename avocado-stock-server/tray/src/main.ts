@@ -203,7 +203,7 @@ function buildMenu(): Menu {
     {
       label: 'Restart server',
       click: () => { stopApi(); setTimeout(spawnApi, 800); },
-      enabled: !!apiProcess || apiStartTs !== null,
+      enabled: true,
     },
     { type: 'separator' },
     {
@@ -239,7 +239,7 @@ function buildMenu(): Menu {
     {
       label: 'Launch Avocado Stock Client',
       click: () => { void shell.openExternal('avocado-stock://open'); },
-      enabled: false,
+      enabled: true,
     },
     { type: 'separator' },
     { role: 'quit', label: 'Quit gateway', click: quitGateway },
@@ -334,23 +334,26 @@ function setAutostart(enable: boolean): void {
 // ---------------------------------------------------------------------------
 function installService(): void {
   const { execFileSync } = require('node:child_process');
-  const svcXml = path.join(INSTALL_ROOT, 'AvocadoStockServer.service.xml');
   const serviceExe = path.join(INSTALL_ROOT, 'winsw.exe'); // shipped by installer
   try {
+    // Elevate via PowerShell -Verb RunAs so a UAC prompt appears if not already admin
     execFileSync(
-      serviceExe,
-      ['install'],
-      { cwd: path.dirname(svcXml), windowsHide: true, stdio: 'pipe' },
+      'powershell.exe',
+      [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+        `Start-Process -FilePath "${serviceExe}" -ArgumentList "install" -WorkingDirectory "${INSTALL_ROOT}" -Verb RunAs -Wait`,
+      ],
+      { windowsHide: true },
     );
     isServiceMode = true;
     tray?.setContextMenu(buildMenu());
-    logGateway('Windows Service installed.');
+    logGateway('Windows Service install requested with UAC elevation.');
   } catch (err) {
     logGateway('service install failed:', (err as Error).message);
     void dialog.showMessageBox({
       type: 'error',
       title: 'Avocado Stock Gateway',
-      message: 'Could not install the Windows Service. Run the tray as administrator and try again.',
+      message: 'Could not install the Windows Service. Administrator privileges were declined.',
     });
   }
 }
@@ -359,10 +362,17 @@ function removeService(): void {
   const { execFileSync } = require('node:child_process');
   const serviceExe = path.join(INSTALL_ROOT, 'winsw.exe');
   try {
-    execFileSync(serviceExe, ['stop', 'uninstall'], { windowsHide: true, stdio: 'pipe' });
+    execFileSync(
+      'powershell.exe',
+      [
+        '-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command',
+        `Start-Process -FilePath "${serviceExe}" -ArgumentList "stop" -Verb RunAs -Wait; Start-Process -FilePath "${serviceExe}" -ArgumentList "uninstall" -Verb RunAs -Wait`,
+      ],
+      { windowsHide: true },
+    );
     isServiceMode = false;
     tray?.setContextMenu(buildMenu());
-    logGateway('Windows Service removed.');
+    logGateway('Windows Service removal requested with UAC elevation.');
   } catch (err) {
     logGateway('service remove failed:', (err as Error).message);
   }
@@ -430,7 +440,9 @@ function quitGateway(): void {
 // app lifecycle
 // ---------------------------------------------------------------------------
 app.whenReady().then(() => {
-  const icon = nativeImage.createFromPath(path.join(APP_ROOT, 'assets', 'tray-icon.png'));
+  // Tray icon asset is .ico (tray-icon.ico), not .png
+  const iconPath = path.join(APP_ROOT, 'assets', 'tray-icon.ico');
+  const icon = nativeImage.createFromPath(iconPath);
   tray = new Tray(icon.isEmpty() ? nativeImage.createEmpty() : icon);
   tray.setToolTip('Avocado Stock Gateway');
   tray.setContextMenu(buildMenu());
