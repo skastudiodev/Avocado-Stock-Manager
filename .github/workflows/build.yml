@@ -232,8 +232,8 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          # Push latest.json to the repo root on master so both the server's
-          # updateGuard and the tray app can read it without a clone.
+          # Publish latest.json to the repo root for compatibility and manual
+          # tooling. The server and tray now query GitHub Releases directly.
           #
           # latest.json is generated in the repo root by the earlier step and is
           # NOT tracked, so `git checkout master` leaves it in place. We must

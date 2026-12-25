@@ -4,15 +4,13 @@
 // It does three things:
 //   1. Reads the version of the code that is ACTUALLY RUNNING on this machine
 //      (from the installed avocado-stock-server/package.json).
-//   2. Periodically fetches the version of avocado-stock-server/package.json
-//      from the GitHub repository (raw file, no clone, no download).
-//   3. Compares them. If the repo is newer, it logs a WARN line, fires an OS
-//      toast, and exposes the result on GET /api/version so the Windows app can
-//      show a popup telling the operator to re-run the installer.
+//   2. Periodically fetches the latest GitHub release and locates its client
+//      and server installer assets.
+//   3. Compares the server version. If newer, it logs a WARN line, fires an OS
+//      toast, and exposes both installers on GET /api/version.
 //
-// Nothing here downloads or applies an update — it only detects one. Applying
-// it is still `install-windows.ps1` / `install-linux.sh` (git fetch + npm i),
-// which is the safe behaviour for a machine holding a live SQLite database.
+// Nothing here installs an update — the client and tray expose direct installer
+// downloads, and applying an update remains an explicit operator action.
 // ============================================================================
 
 import { dirname } from 'node:path';
@@ -26,14 +24,19 @@ const execFileAsync = promisify(execFile);
 export interface VersionStatus {
   /** Version of the server code running on this machine. */
   current: string;
-  /** Version published in the repository, or null if it could not be read. */
+  /** Latest server installer version published in the GitHub release. */
   latest: string | null;
   /** True when `latest` is strictly newer than `current`. */
   updateAvailable: boolean;
-  /** Where `latest` came from (raw URL) — null when the check has not run. */
+  /** Where the GitHub release check was performed. */
   source: string | null;
-  /** Installer URL for `latest`, when the release manifest published one. */
+  /** Server installer download URL for `latest`. */
   downloadUrl: string | null;
+  /** Latest client version and direct installer URL from the same release. */
+  clientLatest: string | null;
+  clientDownloadUrl: string | null;
+  releaseName: string | null;
+  releaseUrl: string | null;
   /** ISO timestamp of the last successful/attempted remote check. */
   checkedAt: string | null;
   /** Last error message from the remote check, for diagnostics. */
@@ -53,7 +56,6 @@ const CURRENT_VERSION = SERVER_VERSION;
 // Remote (published) version
 // ---------------------------------------------------------------------------
 const DEFAULT_REPO = 'skastudiodev/avocado-stock-manager';
-const DEFAULT_SUBTREE = 'avocado-stock-server';
 
 /** Derive "owner/repo" from the local git remote, falling back to DEFAULT_REPO. */
 async function resolveRepo(): Promise<string> {
@@ -75,63 +77,106 @@ async function resolveRepo(): Promise<string> {
   return DEFAULT_REPO;
 }
 
-interface RemoteVersion {
-  version: string | null;
+interface RemoteRelease {
+  serverVersion: string | null;
+  clientVersion: string | null;
   source: string;
   error: string | null;
-  /** Installer download URL, when the channel published one. */
-  downloadUrl: string | null;
+  serverDownloadUrl: string | null;
+  clientDownloadUrl: string | null;
+  releaseName: string | null;
+  releaseUrl: string | null;
 }
 
-/**
- * Prefer the release manifest (`latest.json`), which is what the gateway
- * installer needs anyway: it carries the .exe URL + checksum alongside the
- * version. Fall back to the raw package.json so older tags / branches without a
- * manifest still report an update correctly.
- */
-async function fetchRemoteVersion(): Promise<RemoteVersion> {
+function semverFromAsset(name: string, type: 'client' | 'server'): string | null {
+  const pattern = type === 'client'
+    ? /^Avocado\.Stock\.Manager\.Setup\.(\d+\.\d+\.\d+(?:-[\w.-]+)?)\.exe$/i
+    : /^AvocadoStockServer-(\d+\.\d+\.\d+(?:-[\w.-]+)?)-Setup\.exe$/i;
+  return name.match(pattern)?.[1] ?? null;
+}
+
+function releaseVersion(name: string, tag: string): string | null {
+  return [name, tag]
+    .map((value) => value.match(/(?:^|[^0-9])v?(\d+\.\d+\.\d+(?:-[\w.-]+)?)(?:$|[^0-9])/i)?.[1])
+    .find((value): value is string => !!value) ?? null;
+}
+
+function safeReleaseUrl(value: unknown, repo: string): string | null {
+  if (typeof value !== 'string') return null;
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.hostname === 'github.com' &&
+      url.pathname.toLowerCase().startsWith(`/${repo.toLowerCase()}/releases/`) ? url.toString() : null;
+  } catch {
+    return null;
+  }
+}
+
+async function fetchRemoteRelease(): Promise<RemoteRelease> {
   const repo = await resolveRepo();
-  const branch = (process.env.UPDATE_CHECK_BRANCH || 'master').trim();
-  const subtree = (process.env.UPDATE_CHECK_SUBTREE || DEFAULT_SUBTREE).trim();
-  const rawBase = `https://raw.githubusercontent.com/${repo}`;
-
-  const candidates: Array<{ source: string; pick: (json: any) => { version?: string; url?: string } }> = [
-    {
-      // Published by CI on every release; also readable straight from master.
-      source: process.env.UPDATE_CHECK_MANIFEST_URL || `${rawBase}/master/latest.json`,
-      pick: (j) => ({ version: j?.server?.version, url: j?.server?.url }),
-    },
-    {
-      source: `${rawBase}/${branch}/${subtree}/package.json`,
-      pick: (j) => ({ version: j?.version }),
-    },
-  ];
-
-  let lastError = 'no reachable version source';
-  for (const { source, pick } of candidates) {
+  const source = `https://api.github.com/repos/${repo}/releases/latest`;
+  try {
+    const controller = new AbortController();
+    const timeout = setTimeout(() => controller.abort(), 8000);
+    let res: Response;
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 8000);
-      const res = await fetch(source, { signal: controller.signal, headers: { accept: 'application/json' } });
+      res = await fetch(source, {
+        signal: controller.signal,
+        headers: {
+          accept: 'application/vnd.github+json',
+          'x-github-api-version': '2022-11-28',
+          'user-agent': 'Avocado-Stock-Manager',
+        },
+      });
+    } finally {
       clearTimeout(timeout);
-      if (!res.ok) {
-        lastError = `HTTP ${res.status} from ${source}`;
-        continue;
-      }
+    }
+    if (!res.ok) throw new Error(`GitHub release API returned HTTP ${res.status}`);
 
-      const json = await res.json();
-      const { version, url } = pick(json) ?? {};
-      if (typeof version !== 'string') {
-        lastError = `no server version field in ${source}`;
-        continue;
-      }
-      return { version, source, error: null, downloadUrl: typeof url === 'string' ? url : null };
-    } catch (err) {
-      lastError = err instanceof Error ? err.message : String(err);
+    const json = await res.json() as {
+      name?: unknown
+      tag_name?: unknown
+      html_url?: unknown
+      assets?: Array<{ name?: unknown; browser_download_url?: unknown }>
+    }
+    const name = typeof json.name === 'string' ? json.name : '';
+    const tag = typeof json.tag_name === 'string' ? json.tag_name : '';
+    const assets = Array.isArray(json.assets) ? json.assets : [];
+    const clientAsset = assets.find((asset) =>
+      typeof asset.name === 'string' && semverFromAsset(asset.name, 'client'),
+    )
+    const serverAsset = assets.find((asset) =>
+      typeof asset.name === 'string' && semverFromAsset(asset.name, 'server'),
+    )
+    const version = releaseVersion(name, tag)
+    const serverVersion =
+      (typeof serverAsset?.name === 'string' && semverFromAsset(serverAsset.name, 'server')) || version
+    const clientVersion =
+      (typeof clientAsset?.name === 'string' && semverFromAsset(clientAsset.name, 'client')) || version
+    if (!serverVersion && !clientVersion) throw new Error('Latest GitHub release has no parseable client/server version.')
+
+    return {
+      serverVersion: serverVersion ?? null,
+      clientVersion: clientVersion ?? null,
+      source,
+      error: null,
+      serverDownloadUrl: safeReleaseUrl(serverAsset?.browser_download_url, repo),
+      clientDownloadUrl: safeReleaseUrl(clientAsset?.browser_download_url, repo),
+      releaseName: name || tag || null,
+      releaseUrl: safeReleaseUrl(json.html_url, repo),
+    }
+  } catch (err) {
+    return {
+      serverVersion: null,
+      clientVersion: null,
+      source,
+      error: err instanceof Error ? err.message : String(err),
+      serverDownloadUrl: null,
+      clientDownloadUrl: null,
+      releaseName: null,
+      releaseUrl: null,
     }
   }
-
-  return { version: null, source: candidates[candidates.length - 1].source, error: lastError, downloadUrl: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -165,6 +210,10 @@ const status: VersionStatus = {
   updateAvailable: false,
   source: null,
   downloadUrl: null,
+  clientLatest: null,
+  clientDownloadUrl: null,
+  releaseName: null,
+  releaseUrl: null,
   checkedAt: null,
   lastError: null,
 };
@@ -172,13 +221,18 @@ const status: VersionStatus = {
 let lastToastFor: string | null = null;
 
 async function refresh(): Promise<VersionStatus> {
-  const { version, source, error, downloadUrl } = await fetchRemoteVersion();
-  status.latest = version;
+  const release = await fetchRemoteRelease();
+  const { serverVersion, clientVersion, source, error } = release;
+  status.latest = serverVersion;
   status.source = source;
-  status.downloadUrl = downloadUrl;
+  status.downloadUrl = release.serverDownloadUrl;
+  status.clientLatest = clientVersion;
+  status.clientDownloadUrl = release.clientDownloadUrl;
+  status.releaseName = release.releaseName;
+  status.releaseUrl = release.releaseUrl;
   status.checkedAt = new Date().toISOString();
   status.lastError = error;
-  status.updateAvailable = version !== null && isOlderThan(status.current, version);
+  status.updateAvailable = serverVersion !== null && isOlderThan(status.current, serverVersion);
 
   if (status.updateAvailable) {
     console.warn(

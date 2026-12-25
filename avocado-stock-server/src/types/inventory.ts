@@ -428,6 +428,9 @@ export interface PoLineRow {
   received_pcs: number
   qc_loss_pcs: number
   returned_pcs: number
+  inventory_id?: number | null
+  available_pcs?: number
+  movement_date?: string | null
 }
 
 export interface PoReceiptInput {

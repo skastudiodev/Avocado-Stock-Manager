@@ -785,6 +785,41 @@ export function uploadTransferNotePhoto(
   }
 }
 
+/** Delete transfer-note photos once they are older than 30 days. */
+export function cleanupExpiredTransferNotePhotos(): number {
+  const expired = all<{ id: number; note_id: number; filename: string }>(
+    `SELECT id, note_id, filename
+       FROM transfer_note_photos
+      WHERE created_at <= datetime('now', '-30 days')
+      ORDER BY created_at`,
+  );
+  let deleted = 0;
+
+  for (const photo of expired) {
+    const dir = path.resolve(path.dirname(getDbFilePath()), 'uploads', 'transfer-notes', String(photo.note_id));
+    const filePath = path.resolve(dir, photo.filename);
+    const relativePath = path.relative(dir, filePath);
+    if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) {
+      console.warn(`[transfer-notes] skipped unsafe expired photo path for photo #${photo.id}`);
+      continue;
+    }
+
+    try {
+      try {
+        unlinkSync(filePath);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      }
+      run(`DELETE FROM transfer_note_photos WHERE id = $id`, { id: photo.id });
+      deleted += 1;
+    } catch (err) {
+      console.warn(`[transfer-notes] could not delete expired photo #${photo.id}:`, (err as Error).message);
+    }
+  }
+
+  return deleted;
+}
+
 /** Delete an attached photo (admin or the uploader). */
 export function deleteTransferNotePhoto(
   photo_id: number,
@@ -923,12 +958,19 @@ export function transferHoldSummary(): {
   };
 }
 
-/** Get the filesystem path for a stored photo (for serving). */
-export function getTransferNotePhotoPath(note_id: number, filename: string): string | null {
-  const note = get<TransferNote>(`SELECT id FROM transfer_notes WHERE id = $id`, { id: note_id });
-  if (!note) return null;
+/** Get a stored photo path and its MIME type (for serving). */
+export function getTransferNotePhoto(
+  note_id: number,
+  filename: string,
+): { filePath: string; content_type: string } | null {
+  const photo = get<{ content_type: string }>(
+    `SELECT content_type FROM transfer_note_photos WHERE note_id = $note_id AND filename = $filename`,
+    { note_id, filename },
+  );
+  if (!photo) return null;
   const dir = transferNoteUploadDir(note_id);
   const filePath = path.resolve(path.join(dir, filename));
-  if (!filePath.startsWith(path.resolve(dir))) return null;   // no path traversal
-  return existsSync(filePath) ? filePath : null;
+  const relativePath = path.relative(path.resolve(dir), filePath);
+  if (relativePath.startsWith('..') || path.isAbsolute(relativePath)) return null;
+  return existsSync(filePath) ? { filePath, content_type: photo.content_type } : null;
 }

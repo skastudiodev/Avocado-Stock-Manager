@@ -5,7 +5,9 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate, operatorOrAdmin } from '../middleware/auth.js';
-import { recordWastage, recordWastageLegacy, editWastage, voidWastage, listWastage } from '../services/ledger.js';
+import {
+  recordWastage, recordWastageLegacy, editWastage, voidWastage, listWastage, getWastageEditDetail,
+} from '../services/ledger.js';
 import type { WastageInput, WastageLineInput, WastageLegacyInput, StockFilters } from '../types/inventory.js';
 
 const wastageLineSchema = z.object({
@@ -98,6 +100,13 @@ export async function wastageRoutes(app: FastifyInstance) {
 
     const wastage = listWastage(filters);
     return reply.send({ ok: true, data: wastage });
+  });
+
+  // GET /api/wastage/:id — source lots and quantities for safe transaction editing
+  app.get('/api/wastage/:id', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+    const detail = getWastageEditDetail((req.params as any).id);
+    if (!detail) return reply.code(404).send({ ok: false, error: 'Wastage record not found.' });
+    return reply.send({ ok: true, data: detail });
   });
 
   // PATCH /api/wastage/:id (edit - 3-day window)

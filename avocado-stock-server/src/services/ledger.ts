@@ -822,6 +822,7 @@ function isWithinEditWindow(createdAt: string): boolean {
 export function editSale(
   txnGroup: string,
   newLines: SaleLineInput[],
+  newPartyId: number | undefined,
   movementDate: string,
   invoiceNumber: string | null,
   notes: string | null,
@@ -830,12 +831,23 @@ export function editSale(
 ): MutationResult {
   const backup = createBackupSafe('before-sale-edit')
   return transact(() => {
-    const record = get<{ id: string; created_at: string; created_by_user_id: number | null; status: string }>(
+    const record = get<{
+      id: string
+      party_id: number
+      created_at: string
+      created_by_user_id: number | null
+      status: string
+    }>(
       `SELECT * FROM sale_records WHERE id = $id`,
       { id: txnGroup },
     )
     if (!record) throw new LedgerError(`Sale record ${txnGroup} not found`)
     if (record.status === 'VOIDED') throw new LedgerError('Cannot edit a voided sale.')
+    const partyId = newPartyId ?? record.party_id
+    const party = get<{ channel: string }>(`SELECT channel FROM parties WHERE id = $id`, { id: partyId })
+    if (!party || party.channel === 'MT') {
+      throw new LedgerError('Select a valid General Trade or 2 No. Market party for this sale.')
+    }
 
     const isOwner = record.created_by_user_id === userId
     const withinWindow = isWithinEditWindow(record.created_at)
@@ -843,14 +855,15 @@ export function editSale(
       throw new LedgerError('Edit window expired (3 days) or not the record owner. Only admin can modify.')
     }
 
-    // Void old movements
-    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg`, { tg: txnGroup })
-
-    // Restore stock from voided movements
+    // Restore only the currently active version; older edits remain voided for audit.
     const oldMovements = all<StockMovement>(
-      `SELECT * FROM stock_movements WHERE txn_group = $tg AND movement_type IN ('SALE_GT','SALE_MT','SALE_TWO_NO')`,
+      `SELECT * FROM stock_movements WHERE txn_group = $tg AND voided_at IS NULL
+        AND movement_type IN ('SALE_GT','SALE_MT','SALE_TWO_NO')`,
       { tg: txnGroup },
     )
+    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg AND voided_at IS NULL`, { tg: txnGroup })
+
+    // Restore stock from the just-voided movements.
     for (const m of oldMovements) {
       applyDelta(
         {
@@ -875,7 +888,6 @@ export function editSale(
         throw new LedgerError(`Insufficient stock: only ${src.qty_pcs} pcs available to sell.`)
       }
       // Need party to determine movement type
-      const party = get<{ channel: string }>(`SELECT channel FROM parties WHERE id = $id`, { id: src.id })
       const movementType = saleTypeForChannel(party?.channel ?? 'GT')
       applyDelta(
         {
@@ -894,7 +906,7 @@ export function editSale(
         container_id: src.container_id,
         from_branch_id: src.branch_id,
         from_storage_id: src.storage_location_id,
-        party_id: src.id, // This is wrong - need party from context
+        party_id: partyId,
         count_code: src.count_code,
         pack_type: src.pack_type,
         pack_qty: qty,
@@ -911,9 +923,10 @@ export function editSale(
     // Update header
     run(
       `UPDATE sale_records SET status = 'EDITED', last_modified_at = datetime('now'), last_modified_by = $uid,
+          party_id = $party,
           movement_date = $md, invoice_number = $inv, notes = $notes, total_pcs = $total
        WHERE id = $id`,
-      { id: txnGroup, md: movementDate, inv: invoiceNumber, notes, total: totalPcs, uid: userId },
+      { id: txnGroup, party: partyId, md: movementDate, inv: invoiceNumber, notes, total: totalPcs, uid: userId },
     )
 
     return { ok: true, backup: backup.name, txn_group: txnGroup }
@@ -949,14 +962,15 @@ export function editWastage(
       throw new LedgerError('Edit window expired (3 days) or not the record owner. Only admin can modify.')
     }
 
-    // Void old movements
-    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg`, { tg: txnGroup })
-
-    // Restore stock
+    // Restore only the currently active version; older edits remain voided for audit.
     const oldMovements = all<StockMovement>(
-      `SELECT * FROM stock_movements WHERE txn_group = $tg AND movement_type = 'WASTAGE'`,
+      `SELECT * FROM stock_movements WHERE txn_group = $tg AND voided_at IS NULL
+        AND movement_type = 'WASTAGE'`,
       { tg: txnGroup },
     )
+    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg AND voided_at IS NULL`, { tg: txnGroup })
+
+    // Restore stock.
     for (const m of oldMovements) {
       applyDelta(
         {
@@ -1046,12 +1060,13 @@ export function voidSale(
       throw new LedgerError('Void window expired (3 days) or not the record owner. Only admin can void.')
     }
 
-    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg`, { tg: txnGroup })
-
     const oldMovements = all<StockMovement>(
-      `SELECT * FROM stock_movements WHERE txn_group = $tg AND movement_type IN ('SALE_GT','SALE_MT','SALE_TWO_NO')`,
+      `SELECT * FROM stock_movements WHERE txn_group = $tg AND voided_at IS NULL
+        AND movement_type IN ('SALE_GT','SALE_MT','SALE_TWO_NO')`,
       { tg: txnGroup },
     )
+    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg AND voided_at IS NULL`, { tg: txnGroup })
+
     for (const m of oldMovements) {
       applyDelta(
         {
@@ -1094,12 +1109,13 @@ export function voidWastage(
       throw new LedgerError('Void window expired (3 days) or not the record owner. Only admin can void.')
     }
 
-    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg`, { tg: txnGroup })
-
     const oldMovements = all<StockMovement>(
-      `SELECT * FROM stock_movements WHERE txn_group = $tg AND movement_type = 'WASTAGE'`,
+      `SELECT * FROM stock_movements WHERE txn_group = $tg AND voided_at IS NULL
+        AND movement_type = 'WASTAGE'`,
       { tg: txnGroup },
     )
+    run(`UPDATE stock_movements SET voided_at = datetime('now') WHERE txn_group = $tg AND voided_at IS NULL`, { tg: txnGroup })
+
     for (const m of oldMovements) {
       applyDelta(
         {
@@ -1376,17 +1392,167 @@ export function listPoLines(poId: number): PoLineRow[] {
   return all<PoLineRow>(
     `SELECT l.id, l.po_id, c.container_code, b.name AS brand_name,
             l.count_code, l.pack_type, br.code AS branch_code, sl.name AS storage_name,
-            l.container_id, l.branch_id, l.storage_location_id,
-            l.dispatched_pcs, l.received_pcs, l.qc_loss_pcs, l.returned_pcs
+            l.container_id, l.brand_id, l.branch_id, l.storage_location_id,
+            l.dispatched_pcs, l.received_pcs, l.qc_loss_pcs, l.returned_pcs,
+            i.id AS inventory_id, COALESCE(i.qty_pcs, 0) AS available_pcs,
+            (SELECT MIN(m.movement_date) FROM stock_movements m
+              WHERE m.po_id = l.po_id AND m.movement_type = 'MT_DISPATCH'
+                AND m.voided_at IS NULL) AS movement_date
        FROM mt_po_lines l
        JOIN containers c ON c.id = l.container_id
        JOIN brands b ON b.id = l.brand_id
        JOIN branches br ON br.id = l.branch_id
        JOIN storage_locations sl ON sl.id = l.storage_location_id
+       LEFT JOIN inventory i ON i.container_id = l.container_id
+        AND i.branch_id = l.branch_id
+        AND i.storage_location_id = l.storage_location_id
+        AND i.count_code = l.count_code
+        AND i.pack_type = l.pack_type
       WHERE l.po_id = $po_id
       ORDER BY (l.count_code = 'MIX'), l.count_code, c.container_code`,
     { po_id: poId },
   )
+}
+
+export function editDispatchedPo(
+  poId: number,
+  input: PoDispatchInput,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  if (userRole !== 'ADMIN') throw new LedgerError('Only admins can edit purchase orders.')
+  const backup = createBackupSafe('before-po-edit')
+  return transact(() => {
+    const po = get<MtPurchaseOrder>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    if (!po) throw new LedgerError(`PO #${poId} not found`)
+    if (po.status !== 'DISPATCHED') {
+      throw new LedgerError('Only POs awaiting GRN reconciliation can be edited.')
+    }
+    const party = get<{ channel: string }>(`SELECT channel FROM parties WHERE id = $id`, { id: input.party_id })
+    if (!party || party.channel !== 'MT') throw new LedgerError('Select a valid Modern Trade party.')
+    const poNumber = input.po_number.trim()
+    if (!poNumber) throw new LedgerError('PO number is required.')
+    const duplicate = get<{ id: number }>(
+      `SELECT id FROM mt_purchase_orders WHERE po_number = $number COLLATE NOCASE AND id <> $id`,
+      { number: poNumber, id: poId },
+    )
+    if (duplicate) throw new LedgerError(`PO number "${poNumber}" already exists.`)
+    const lines = input.lines ?? []
+    if (!lines.length) throw new LedgerError('PO must have at least one stock lot.')
+
+    const oldDispatch = all<StockMovement>(
+      `SELECT * FROM stock_movements
+        WHERE po_id = $id AND movement_type = 'MT_DISPATCH' AND voided_at IS NULL`,
+      { id: poId },
+    )
+    const oldDate = oldDispatch[0]?.movement_date ?? input.movement_date
+
+    for (const movement of oldDispatch) {
+      applyDelta(
+        {
+          brand_id: movement.brand_id,
+          container_id: movement.container_id,
+          branch_id: movement.from_branch_id!,
+          storage_location_id: movement.from_storage_id!,
+          count_code: movement.count_code,
+          pack_type: movement.pack_type,
+        },
+        -movement.delta_pcs,
+      )
+    }
+    run(
+      `UPDATE stock_movements SET voided_at = datetime('now')
+        WHERE po_id = $id AND movement_type = 'MT_DISPATCH' AND voided_at IS NULL`,
+      { id: poId },
+    )
+
+    const dispatchLines: Array<{ src: InventoryRow; qty: number }> = []
+    for (const line of lines) {
+      const src = getInventoryById(line.inventory_id)
+      const qty = roundPcs(line.qty_pcs)
+      if (qty <= 0) throw new LedgerError('PO quantities must be greater than zero.')
+      if (qty > src.qty_pcs) {
+        throw new LedgerError(
+          `Insufficient stock for ${src.container_code} · ${src.count_code}: only ${src.qty_pcs} pcs available.`,
+        )
+      }
+      dispatchLines.push({ src, qty })
+    }
+
+    run(`DELETE FROM mt_po_lines WHERE po_id = $id`, { id: poId })
+    const totalPcs = dispatchLines.reduce((total, line) => total + line.qty, 0)
+    const head = dispatchLines[0].src
+    for (const { src, qty } of dispatchLines) {
+      applyDelta(
+        {
+          brand_id: src.brand_id,
+          container_id: src.container_id,
+          branch_id: src.branch_id,
+          storage_location_id: src.storage_location_id,
+          count_code: src.count_code,
+          pack_type: src.pack_type,
+        },
+        -qty,
+      )
+      run(
+        `INSERT INTO mt_po_lines
+           (po_id, container_id, brand_id, branch_id, storage_location_id,
+            count_code, pack_type, dispatched_pcs)
+         VALUES
+           ($po_id, $container_id, $brand_id, $branch_id, $storage_location_id,
+            $count_code, $pack_type, $dispatched_pcs)`,
+        {
+          po_id: poId,
+          container_id: src.container_id,
+          brand_id: src.brand_id,
+          branch_id: src.branch_id,
+          storage_location_id: src.storage_location_id,
+          count_code: src.count_code,
+          pack_type: src.pack_type,
+          dispatched_pcs: qty,
+        },
+      )
+      insertMovement({
+        movement_type: 'MT_DISPATCH',
+        brand_id: src.brand_id,
+        container_id: src.container_id,
+        from_branch_id: src.branch_id,
+        from_storage_id: src.storage_location_id,
+        party_id: input.party_id,
+        po_id: poId,
+        count_code: src.count_code,
+        pack_type: src.pack_type,
+        pack_qty: qty,
+        delta_pcs: -qty,
+        movement_date: input.movement_date || oldDate,
+        created_by_user_id: userId,
+      })
+    }
+    run(
+      `UPDATE mt_purchase_orders
+          SET po_number = $number, invoice_number = $invoice, party_id = $party,
+              container_id = $container, brand_id = $brand, branch_id = $branch,
+              storage_location_id = $storage, count_code = $count, dispatched_pcs = $total
+        WHERE id = $id`,
+      {
+        id: poId,
+        number: poNumber,
+        invoice: (input.invoice_number ?? '').trim() || null,
+        party: input.party_id,
+        container: head.container_id,
+        brand: head.brand_id,
+        branch: head.branch_id,
+        storage: head.storage_location_id,
+        count: head.count_code,
+        total: totalPcs,
+      },
+    )
+    run(`UPDATE parties SET last_branch_id = $branch WHERE id = $party`, {
+      branch: head.branch_id,
+      party: input.party_id,
+    })
+    return { ok: true, backup: backup.name, moved_lines: dispatchLines.length }
+  })
 }
 
 export function deleteDispatchedPo(poId: number, userId?: number): MutationResult & { restoredLines: PoLineRow[] } {
@@ -1419,12 +1585,13 @@ export function deleteDispatchedPo(poId: number, userId?: number): MutationResul
         pack_type: line.pack_type,
         pack_qty: line.dispatched_pcs,
         delta_pcs: line.dispatched_pcs,
-        reason: `PO ${po.po_number} deleted — stock restored`,
+        reason: `PO ${po.po_number} deleted — dispatch reversed and stock restored`,
         movement_date: new Date().toISOString().slice(0, 10),
         created_by_user_id: userId ?? null,
       })
     }
     run(`DELETE FROM mt_po_lines WHERE po_id = $id`, { id: poId })
+    run(`UPDATE stock_movements SET po_id = NULL WHERE po_id = $id`, { id: poId })
     run(`DELETE FROM mt_purchase_orders WHERE id = $id`, { id: poId })
     return { ok: true, backup: backup.name, restoredLines: lines }
   })
@@ -1435,6 +1602,7 @@ export function runReconcile(): { ok: boolean; mismatches: Array<{ container_cod
     `WITH mov AS (
         SELECT container_id, count_code, SUM(delta_pcs) AS movement_sum
           FROM stock_movements
+        WHERE voided_at IS NULL
          GROUP BY container_id, count_code),
      inv AS (
         SELECT container_id, count_code, SUM(qty_pcs) AS inventory_pcs
@@ -1459,6 +1627,7 @@ export interface SaleSummaryRow {
   movement_date: string
   invoice_number: string | null
   notes: string | null
+  status: string
   party_id: number
   party_name: string | null
   party_channel: string | null
@@ -1471,7 +1640,74 @@ export interface SaleSummaryRow {
   within_edit_window: boolean
 }
 
-export function listSales(filters: StockFilters = {}): SaleSummaryRow[] {
+export interface TransactionEditLine extends InventoryRow {
+  transaction_qty_pcs: number
+}
+
+export interface SaleEditDetail {
+  id: string
+  party_id: number
+  movement_date: string
+  invoice_number: string | null
+  notes: string | null
+  status: string
+  lines: TransactionEditLine[]
+}
+
+export interface WastageEditDetail {
+  id: string
+  movement_date: string
+  reason: string
+  invoice_number: string | null
+  notes: string | null
+  status: string
+  lines: TransactionEditLine[]
+}
+
+function transactionEditLines(txnGroup: string, movementTypeSql: string): TransactionEditLine[] {
+  return all<TransactionEditLine>(
+    `SELECT i.*, b.name AS brand_name, c.container_code,
+            br.name AS branch_name, br.code AS branch_code, sl.name AS storage_name,
+            -SUM(m.delta_pcs) AS transaction_qty_pcs
+       FROM stock_movements m
+       JOIN inventory i ON i.container_id = m.container_id
+        AND i.branch_id = m.from_branch_id
+        AND i.storage_location_id = m.from_storage_id
+        AND i.count_code = m.count_code
+        AND i.pack_type = m.pack_type
+       JOIN brands b ON b.id = i.brand_id
+       JOIN containers c ON c.id = i.container_id
+       JOIN branches br ON br.id = i.branch_id
+       JOIN storage_locations sl ON sl.id = i.storage_location_id
+      WHERE m.txn_group = $id AND m.voided_at IS NULL
+        AND m.movement_type IN (${movementTypeSql})
+      GROUP BY i.id
+      ORDER BY br.code, sl.name, c.container_code, i.count_code`,
+    { id: txnGroup },
+  )
+}
+
+export function getSaleEditDetail(txnGroup: string): SaleEditDetail | null {
+  const header = get<Omit<SaleEditDetail, 'lines'>>(
+    `SELECT id, party_id, movement_date, invoice_number, notes, status
+       FROM sale_records WHERE id = $id`,
+    { id: txnGroup },
+  )
+  if (!header) return null
+  return { ...header, lines: transactionEditLines(txnGroup, "'SALE_GT','SALE_MT','SALE_TWO_NO'") }
+}
+
+export function getWastageEditDetail(txnGroup: string): WastageEditDetail | null {
+  const header = get<Omit<WastageEditDetail, 'lines'>>(
+    `SELECT id, movement_date, reason, invoice_number, notes, status
+       FROM wastage_records WHERE id = $id`,
+    { id: txnGroup },
+  )
+  if (!header) return null
+  return { ...header, lines: transactionEditLines(txnGroup, "'WASTAGE'") }
+}
+
+export function listSales(filters: StockFilters & { uid?: number } = {}): SaleSummaryRow[] {
   const where: string[] = []
   const p: Record<string, unknown> = {}
   if (filters.party_id) { where.push('sr.party_id = $party_id'); p.party_id = filters.party_id }
@@ -1485,7 +1721,7 @@ export function listSales(filters: StockFilters = {}): SaleSummaryRow[] {
   }
 
   const rows = all<SaleSummaryRow>(
-    `SELECT sr.id, sr.movement_date, sr.invoice_number, sr.notes,
+    `SELECT sr.id, sr.movement_date, sr.invoice_number, sr.notes, sr.status,
             sr.party_id, pt.name AS party_name, pt.channel AS party_channel,
             sr.total_pcs,
             (SELECT COUNT(*) FROM stock_movements sm WHERE sm.txn_group = sr.id AND sm.movement_type IN ('SALE_GT','SALE_MT','SALE_TWO_NO') AND sm.voided_at IS NULL) AS line_count,
@@ -1506,7 +1742,7 @@ export function listSales(filters: StockFilters = {}): SaleSummaryRow[] {
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY sr.movement_date DESC, sr.created_at DESC
        LIMIT 500`,
-    { ...p, uid: filters.limit ?? 0 }, // uid will be set by caller via middleware
+    { ...p, uid: filters.uid ?? 0 },
   )
   return rows
 }
@@ -1517,6 +1753,7 @@ export interface WastageSummaryRow {
   reason: string
   invoice_number: string | null
   notes: string | null
+  status: string
   total_pcs: number
   line_count: number
   created_at: string
@@ -1526,7 +1763,7 @@ export interface WastageSummaryRow {
   within_edit_window: boolean
 }
 
-export function listWastage(filters: StockFilters = {}): WastageSummaryRow[] {
+export function listWastage(filters: StockFilters & { uid?: number } = {}): WastageSummaryRow[] {
   const where: string[] = []
   const p: Record<string, unknown> = {}
   if (filters.date_from) { where.push('wr.movement_date >= $date_from'); p.date_from = filters.date_from }
@@ -1539,7 +1776,7 @@ export function listWastage(filters: StockFilters = {}): WastageSummaryRow[] {
   if (filters.reason) { where.push('wr.reason = $reason'); p.reason = filters.reason }
 
   const rows = all<WastageSummaryRow>(
-    `SELECT wr.id, wr.movement_date, wr.reason, wr.invoice_number, wr.notes,
+    `SELECT wr.id, wr.movement_date, wr.reason, wr.invoice_number, wr.notes, wr.status,
             wr.total_pcs,
             (SELECT COUNT(*) FROM stock_movements sm WHERE sm.txn_group = wr.id AND sm.movement_type = 'WASTAGE' AND sm.voided_at IS NULL) AS line_count,
             wr.created_at, wr.created_by_user_id, u.username AS created_by_username,
@@ -1558,7 +1795,7 @@ export function listWastage(filters: StockFilters = {}): WastageSummaryRow[] {
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
        ORDER BY wr.movement_date DESC, wr.created_at DESC
        LIMIT 500`,
-    { ...p, uid: filters.limit ?? 0 },
+    { ...p, uid: filters.uid ?? 0 },
   )
   return rows
 }

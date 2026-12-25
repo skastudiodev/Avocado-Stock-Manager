@@ -27,6 +27,7 @@ import { backupRoutes } from './routes/backups.js';
 import { versionRoutes } from './routes/version.js';
 import { startPowerGuard } from './services/powerGuard.js';
 import { startUpdateGuard } from './services/updateGuard.js';
+import { cleanupExpiredTransferNotePhotos } from './services/transfer-notes.js';
 import { advertiseServer } from './services/mdns.js';
 import {
   clearGatewayState,
@@ -80,6 +81,18 @@ async function main() {
   // ------------------------------------------------------------------ database
   // Single call: openDatabase() also applies schema + idempotent migrations.
   openDatabase(config.dbPath);
+
+  const cleanupTransferNotePhotos = () => {
+    try {
+      const deleted = cleanupExpiredTransferNotePhotos();
+      if (deleted > 0) console.info(`[transfer-notes] deleted ${deleted} photo(s) older than 30 days`);
+    } catch (err) {
+      console.warn('[transfer-notes] expired-photo cleanup failed:', (err as Error).message);
+    }
+  };
+  cleanupTransferNotePhotos();
+  const transferPhotoCleanupTimer = setInterval(cleanupTransferNotePhotos, 24 * 60 * 60 * 1000);
+  transferPhotoCleanupTimer.unref?.();
 
   // ------------------------------------------------------------------- fastify
   const app = Fastify({
@@ -175,6 +188,7 @@ async function main() {
     console.log(`[API] received ${signal}, shutting down gracefully...`);
 
     const finish = (code: number) => {
+      clearInterval(transferPhotoCleanupTimer);
       try {
         stopPowerGuard();
       } catch { /* ignore */ }

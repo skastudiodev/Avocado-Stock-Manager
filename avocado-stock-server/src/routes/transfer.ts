@@ -27,7 +27,7 @@ import {
   createTransferNote, confirmTransferNote, completeTransferNote, resolveTransferHold,
   updateTransferNote, cancelTransferNote, deleteTransferNotePhoto,
   listTransferNotes, getTransferNote, transferHoldSummary,
-  uploadTransferNotePhoto, getTransferNotePhotoPath,
+  uploadTransferNotePhoto, getTransferNotePhoto,
 } from '../services/transfer-notes.js';
 import type {
   TransferInput, BulkTransferInput, StockFilters,
@@ -407,11 +407,11 @@ export async function transferRoutes(app: FastifyInstance) {
     const params = req.params as any;
     const note_id = Number(params.note_id);
     const filename = params.filename as string;
-    const filePath = getTransferNotePhotoPath(note_id, filename);
-    if (!filePath) return reply.code(404).send({ ok: false, error: 'Photo not found' });
+    const photo = getTransferNotePhoto(note_id, filename);
+    if (!photo) return reply.code(404).send({ ok: false, error: 'Photo not found' });
     const fs = await import('fs');
-    const stream = fs.createReadStream(filePath);
-    reply.type('image/*');
+    const stream = fs.createReadStream(photo.filePath);
+    reply.type(photo.content_type);
     return reply.send(stream);
   });
 

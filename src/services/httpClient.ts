@@ -50,6 +50,26 @@ class HttpClient {
     return res.json();
   }
 
+  private async requestBlob(path: string): Promise<Blob> {
+    if (!this.baseUrl) await this.init();
+
+    const token = await getToken();
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+
+    if (res.status === 401) {
+      clearToken();
+      throw new Error('Session expired. Please log in again.');
+    }
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ error: res.statusText }));
+      throw new Error(err.error || `HTTP ${res.status}`);
+    }
+    return res.blob();
+  }
+
   // ---- Auth ----
   login(username: string, password: string) {
     return this.request<{ ok: true; data: { token: string; user: any } }>('/api/auth/login', {
@@ -131,10 +151,10 @@ class HttpClient {
       method: 'POST',
       body: formData,
     }),
-    getPhoto: async (note_id: number, filename: string) => {
-      const base = await getServerUrl();
-      return `${base}/api/transfer/note/${note_id}/photo/${encodeURIComponent(filename)}`;
-    },
+    getPhoto: async (note_id: number, filename: string) =>
+      URL.createObjectURL(await httpClient.requestBlob(
+        `/api/transfer/note/${note_id}/photo/${encodeURIComponent(filename)}`,
+      )),
   };
 
   // ---- PO ----
@@ -143,6 +163,7 @@ class HttpClient {
     receipt: (input: any) => this.request<{ ok: true; data: any }>('/api/po/receipt', { method: 'POST', body: JSON.stringify(input) }),
     list: (filters: any = {}) => this.request<{ ok: true; data: any[] }>('/api/po/list', { params: filters }),
     lines: (poId: number) => this.request<{ ok: true; data: any[] }>(`/api/po/${poId}/lines`),
+    update: (poId: number, input: any) => this.request<{ ok: true; data: any }>(`/api/po/${poId}`, { method: 'PATCH', body: JSON.stringify(input) }),
     delete: (poId: number) => this.request<{ ok: true; data: any }>(`/api/po/${poId}`, { method: 'DELETE' }),
   };
 
@@ -151,6 +172,7 @@ class HttpClient {
     create: (input: any) => this.request<{ ok: true; data: any }>('/api/sales', { method: 'POST', body: JSON.stringify(input) }),
     legacy: (input: any) => this.request<{ ok: true; data: any }>('/api/sales/legacy', { method: 'POST', body: JSON.stringify(input) }),
     list: (filters: any = {}) => this.request<{ ok: true; data: any[] }>('/api/sales', { params: filters }),
+    detail: (id: string) => this.request<{ ok: true; data: any }>(`/api/sales/${encodeURIComponent(id)}`),
     update: (id: string, input: any) => this.request<{ ok: true; data: any }>(`/api/sales/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
     delete: (id: string) => this.request<{ ok: true; data: any }>(`/api/sales/${id}`, { method: 'DELETE' }),
   };
@@ -160,6 +182,7 @@ class HttpClient {
     create: (input: any) => this.request<{ ok: true; data: any }>('/api/wastage', { method: 'POST', body: JSON.stringify(input) }),
     legacy: (input: any) => this.request<{ ok: true; data: any }>('/api/wastage/legacy', { method: 'POST', body: JSON.stringify(input) }),
     list: (filters: any = {}) => this.request<{ ok: true; data: any[] }>('/api/wastage', { params: filters }),
+    detail: (id: string) => this.request<{ ok: true; data: any }>(`/api/wastage/${encodeURIComponent(id)}`),
     update: (id: string, input: any) => this.request<{ ok: true; data: any }>(`/api/wastage/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
     delete: (id: string) => this.request<{ ok: true; data: any }>(`/api/wastage/${id}`, { method: 'DELETE' }),
   };
@@ -308,6 +331,7 @@ export const legacyApi: any = {
     receipt: (input: any) => apiCall(httpClient.po.receipt(input)),
     list: (filters: any = {}) => apiCall(httpClient.po.list(filters)),
     lines: (poId: number) => apiCall(httpClient.po.lines(poId)),
+    update: (poId: number, input: any) => apiCall(httpClient.po.update(poId, input)),
     delete: (poId: number) => apiCall(httpClient.po.delete(poId)),
   },
   movements: {

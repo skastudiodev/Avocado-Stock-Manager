@@ -5,7 +5,9 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate, operatorOrAdmin } from '../middleware/auth.js';
-import { recordSale, recordSaleLegacy, editSale, voidSale, listSales } from '../services/ledger.js';
+import {
+  recordSale, recordSaleLegacy, editSale, voidSale, listSales, getSaleEditDetail,
+} from '../services/ledger.js';
 import type { SaleInput, SaleLineInput, SaleLegacyInput, StockFilters } from '../types/inventory.js';
 import type { SaleSummaryRow } from '../services/ledger.js';
 
@@ -33,6 +35,7 @@ const legacySaleSchema = z.object({
 
 const editSaleSchema = z.object({
   lines: z.array(saleLineSchema).min(1),
+  party_id: z.number().int().positive().optional(),
   movement_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   invoice_number: z.string().nullable().optional(),
   notes: z.string().nullable().optional(),
@@ -107,6 +110,13 @@ export async function saleRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: sales });
   });
 
+  // GET /api/sales/:id — source lots and quantities for safe transaction editing
+  app.get('/api/sales/:id', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+    const detail = getSaleEditDetail((req.params as any).id);
+    if (!detail) return reply.code(404).send({ ok: false, error: 'Sale record not found.' });
+    return reply.send({ ok: true, data: detail });
+  });
+
   // PATCH /api/sales/:id (edit - 3-day window enforced by middleware)
   app.patch('/api/sales/:id', {
     preHandler: [authenticate, operatorOrAdmin],
@@ -121,6 +131,7 @@ export async function saleRoutes(app: FastifyInstance) {
             minItems: 1,
             items: { type: 'object', required: ['inventory_id', 'qty_pcs'], properties: { inventory_id: { type: 'integer' }, qty_pcs: { type: 'number', minimum: 1 } } },
           },
+          party_id: { type: 'integer' },
           movement_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
           invoice_number: { type: ['string', 'null'] },
           notes: { type: ['string', 'null'] },
@@ -135,6 +146,7 @@ export async function saleRoutes(app: FastifyInstance) {
     const result = editSale(
       txnGroup,
       input.lines,
+      input.party_id,
       input.movement_date,
       input.invoice_number ?? null,
       input.notes ?? null,

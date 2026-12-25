@@ -1,7 +1,7 @@
 // ============================================================================
 // Sales entry (GT / TWO_NO parties only):
 //   • Party → auto-detects branch (default or recent history), overridable
-//   • Container dropdown lists ONLY containers with stock in that branch
+//   • Pick stock lots from every in-stock container in the selected branch/storage
 //   • Multi-line: tick multiple lots, enter qty per line
 //   • Invoice No field required
 //   • GT: qty entered in 4kg boxes and/or 10kg crates (auto-converts to pcs)
@@ -11,17 +11,26 @@
 
 import { useEffect, useMemo, useState } from 'react'
 import { httpClient } from '../services/httpClient'
-import { useAuth } from '../services/authStore'
 import {
-  Badge, Button, Card, EmptyState, Field, Input, Select, Table,
+  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table, TextArea,
   useAsyncAction, useReload, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
 import { fmtPcs, parseCount, toPieces, piecesTo4kgBoxes } from '../services/conversions'
-import type { InventoryRow, SaleLineInput, StockFilters, Channel } from '../types/inventory'
+import type { InventoryRow, SaleLineInput, Channel } from '../types/inventory'
 
 type PackQtyInput = { boxes: string; crates: string; pcs: string }
+type SaleEditDetail = {
+  id: string
+  party_id: number
+  movement_date: string
+  invoice_number: string | null
+  notes: string | null
+  status: string
+  lines: Array<InventoryRow & { transaction_qty_pcs: number }>
+}
+type SaleEditLine = { row: InventoryRow; qty: string }
 
 export default function SalesForm({
   masters,
@@ -32,7 +41,6 @@ export default function SalesForm({
 }) {
   const toast = useToast()
   const { busy, run } = useAsyncAction()
-  const { user } = useAuth()
 
   const { data: recent, refresh: refreshRecent } = useReload<InventoryRow[]>(
     () => httpClient.stock.inventory({ include_zero: false }).then(r => r.data),
@@ -47,7 +55,6 @@ export default function SalesForm({
   const [partyId, setPartyId] = useState<number | ''>('')
   const [branchId, setBranchId] = useState<number | ''>('')
   const [storageId, setStorageId] = useState<number | ''>('')
-  const [containerId, setContainerId] = useState<number | ''>('')
   const [lotQtys, setLotQtys] = useState<Map<number, PackQtyInput>>(new Map())
   const [date, setDate] = useState(() => {
     const d = new Date()
@@ -57,6 +64,13 @@ export default function SalesForm({
   const [invoiceNumber, setInvoiceNumber] = useState('')
   const [notes, setNotes] = useState('')
   const [autoBranchNote, setAutoBranchNote] = useState('')
+  const [editingSale, setEditingSale] = useState<SaleEditDetail | null>(null)
+  const [editDate, setEditDate] = useState('')
+  const [editPartyId, setEditPartyId] = useState<number | ''>('')
+  const [editInvoiceNumber, setEditInvoiceNumber] = useState('')
+  const [editNotes, setEditNotes] = useState('')
+  const [editLines, setEditLines] = useState<Map<number, SaleEditLine>>(new Map())
+  const [editAddLotId, setEditAddLotId] = useState('')
 
   const storages = useMemo(() => storageForBranch(masters, branchId || null), [masters, branchId])
 
@@ -82,30 +96,27 @@ export default function SalesForm({
     if (!storages.some((s) => s.id === storageId)) setStorageId('')
   }, [branchId])
 
-  // Container dropdown: ONLY containers with available stock in this branch
-  const { data: containers, refresh: refreshContainers } = useReload<any[]>(
-    async () => {
-      if (!branchId) return []
-      return httpClient.stock.availableContainers(branchId as number, storageId as number | null).then(r => r.data)
-    },
-    [branchId, storageId],
-  )
+  // Show every in-stock lot in the selected branch/storage, regardless of container.
+  const lots = useMemo(() => {
+    if (!branchId) return []
+    return (recent ?? []).filter((r) =>
+      r.branch_id === branchId && (!storageId || r.storage_location_id === storageId),
+    )
+  }, [recent, branchId, storageId])
+
+  const editLots = useMemo(() => {
+    const byId = new Map((recent ?? []).map((row) => [row.id, row]))
+    editingSale?.lines.forEach((line) => byId.set(line.id, line))
+    return [...byId.values()]
+  }, [recent, editingSale])
 
   useEffect(() => {
-    if (containerId && !(containers ?? []).some((c) => c.container_id === containerId)) {
-      setContainerId('')
-      setLotQtys(new Map())
-    }
-  }, [containers?.length, branchId])
-
-  // Lots for selected container
-  const { data: lots } = useReload<InventoryRow[]>(
-    async () => {
-      if (!containerId || !branchId) return []
-      return httpClient.stock.containerLines(containerId as number, branchId as number, storageId as number | null).then(r => r.data)
-    },
-    [containerId, branchId, storageId],
-  )
+    setLotQtys((selected) => {
+      const visibleIds = new Set(lots.map((r) => r.id))
+      const next = new Map([...selected].filter(([id]) => visibleIds.has(id)))
+      return next.size === selected.size ? selected : next
+    })
+  }, [lots])
 
   // GT parties only
   const gtParties = masters.parties.filter((p) => p.channel === 'GT' || p.channel === 'TWO_NO')
@@ -127,7 +138,7 @@ export default function SalesForm({
   const entries = useMemo(() => {
     const out: Array<{ row: InventoryRow; pcs: number; valid: boolean; inputs: PackQtyInput }> = []
     for (const [id, inputs] of lotQtys) {
-      const row = lots?.find((r) => r.id === id)
+      const row = lots.find((r) => r.id === id)
       if (!row) continue
       const unit = lotUnit(row)
       const boxes = parseInt(inputs.boxes, 10) || 0
@@ -148,11 +159,11 @@ export default function SalesForm({
 
   const totalPcs = entries.reduce((s, e) => s + (e.pcs > 0 ? e.pcs : 0), 0)
   const anyInvalid = entries.some((e) => !e.valid)
-  const canSubmit = partyId && branchId && containerId && entries.length > 0 && !anyInvalid && invoiceNumber.trim()
+  const canSubmit = partyId && branchId && entries.length > 0 && !anyInvalid && invoiceNumber.trim()
 
   async function submit() {
     if (!canSubmit) {
-      toast('error', 'Complete party, branch, container, at least one lot, invoice number, and valid quantities.')
+      toast('error', 'Complete party, branch, at least one lot, invoice number, and valid quantities.')
       return
     }
     const lines: SaleLineInput[] = entries.map((e) => ({ inventory_id: e.row.id, qty_pcs: e.pcs }))
@@ -166,15 +177,89 @@ export default function SalesForm({
       })
       resetPicking()
       refreshRecent()
-      refreshContainers()
       refreshSales()
       onSaved()
     }, `Sale booked — ${fmtPcs(totalPcs)} pcs to ${masters.parties.find((p) => p.id === partyId)?.name ?? 'party'}.`)
   }
 
+  async function openSaleEdit(id: string) {
+    try {
+      const detail = (await httpClient.sales.detail(id)).data as SaleEditDetail
+      setEditingSale(detail)
+      setEditDate(detail.movement_date)
+      setEditPartyId(detail.party_id)
+      setEditInvoiceNumber(detail.invoice_number ?? '')
+      setEditNotes(detail.notes ?? '')
+      setEditLines(new Map(detail.lines.map((line) => [
+        line.id,
+        { row: line, qty: String(line.transaction_qty_pcs) },
+      ])))
+      setEditAddLotId('')
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not load sale details.')
+    }
+  }
+
+  function addSaleEditLot(id: number) {
+    const row = editLots.find((candidate) => candidate.id === id)
+    if (!row) return
+    setEditLines((current) => new Map(current).set(id, { row, qty: '' }))
+    setEditAddLotId('')
+  }
+
+  function changeSaleEditLine(id: number, field: 'qty' | 'remove', value?: string) {
+    setEditLines((current) => {
+      const next = new Map(current)
+      if (field === 'remove') next.delete(id)
+      else {
+        const line = next.get(id)
+        if (line) next.set(id, { ...line, qty: value ?? '' })
+      }
+      return next
+    })
+  }
+
+  const editSaleEntries = [...editLines.entries()].map(([id, line]) => {
+    const quantity = Math.round(Number(line.qty))
+    const original = editingSale?.lines.find((item) => item.id === id)?.transaction_qty_pcs ?? 0
+    return { id, ...line, quantity, max: line.row.qty_pcs + original }
+  })
+  const editSaleInvalid = editSaleEntries.length === 0 || editSaleEntries.some(
+    (line) => !Number.isInteger(line.quantity) || line.quantity <= 0 || line.quantity > line.max,
+  )
+
+  async function saveSaleEdit() {
+    if (!editingSale || !editPartyId || !editDate || !editInvoiceNumber.trim() || editSaleInvalid) {
+      toast('error', 'Complete the party, date, invoice number, and valid lot quantities.')
+      return
+    }
+    await run(async () => {
+      await httpClient.sales.update(editingSale.id, {
+        lines: editSaleEntries.map((line) => ({ inventory_id: line.id, qty_pcs: line.quantity })),
+        party_id: editPartyId,
+        movement_date: editDate,
+        invoice_number: editInvoiceNumber.trim(),
+        notes: editNotes.trim() || null,
+      })
+      setEditingSale(null)
+      refreshRecent()
+      refreshSales()
+      onSaved()
+    }, 'Sale updated.')
+  }
+
+  async function deleteSale(id: string) {
+    if (!window.confirm('Delete this sale? The sale will be voided and its stock restored; the audit record is retained.')) return
+    await run(async () => {
+      await httpClient.sales.delete(id)
+      refreshRecent()
+      refreshSales()
+      onSaved()
+    }, 'Sale deleted and stock restored.')
+  }
+
   function resetPicking() {
     setLotQtys(new Map())
-    setContainerId('')
     setInvoiceNumber('')
     setNotes('')
   }
@@ -220,7 +305,7 @@ export default function SalesForm({
           <Field label="Invoice No." required hint="Required for sales records.">
             <Input value={invoiceNumber} onChange={(e) => setInvoiceNumber(e.target.value)} placeholder="e.g. INV-2026-001" />
           </Field>
-          <Field label="Branch" required>
+          <Field label="Branch" required hint="Choose stock from any in-stock container at this branch.">
             <Select value={branchId} onChange={(e) => setBranchId(e.target.value ? Number(e.target.value) : '')}>
               <option value="">— select branch —</option>
               {masters.branches.map((b) => (
@@ -236,16 +321,6 @@ export default function SalesForm({
               ))}
             </Select>
           </Field>
-          <Field label="Container (only in-stock)" required hint={containers?.length ? undefined : 'Pick a branch first — containers show live availability.'}>
-            <Select value={containerId} onChange={(e) => setContainerId(e.target.value ? Number(e.target.value) : '')} disabled={!branchId}>
-              <option value="">— select container —</option>
-              {(containers ?? []).map((c) => (
-                <option key={c.container_id} value={c.container_id}>
-                  {c.container_code} ({c.brand_name}) — {fmtPcs(c.available_pcs)} pcs · {c.counts}
-                </option>
-              ))}
-            </Select>
-          </Field>
           <div className="md:col-span-2">
             <Field label="Date">
               <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
@@ -258,7 +333,7 @@ export default function SalesForm({
           </div>
         </div>
 
-        {lots?.length && containerId && (
+        {lots.length > 0 && (
           <div className="mt-4">
             <div className="mb-2 flex items-center gap-2">
               <span className="text-sm font-semibold">Pick lots to sell (enter qty per lot):</span>
@@ -389,7 +464,9 @@ export default function SalesForm({
                 <td className="px-3 py-2 font-semibold">{fmtPcs(s.total_pcs)}</td>
                 <td className="px-3 py-2">{s.line_count}</td>
                 <td className="px-3 py-2">
-                  {s.within_edit_window ? (
+                  {s.status === 'VOIDED' ? (
+                    <Badge tone="slate">Voided</Badge>
+                  ) : s.within_edit_window ? (
                     <Badge tone={s.editable ? 'green' : 'amber'}>
                       {s.editable ? 'Editable' : 'Owner only'}
                     </Badge>
@@ -400,13 +477,11 @@ export default function SalesForm({
                   )}
                 </td>
                 <td className="px-3 py-2 text-right">
-                  {s.editable && (
-                    <Button variant="secondary" size="sm" onClick={() => {
-                      // TODO: Open edit modal
-                      toast('info', 'Edit not yet implemented')
-                    }}>
-                      Edit
-                    </Button>
+                  {s.editable && s.status !== 'VOIDED' && (
+                    <div className="flex justify-end gap-2">
+                      <Button variant="secondary" size="sm" onClick={() => void openSaleEdit(s.id)}>Edit</Button>
+                      <Button variant="danger" size="sm" onClick={() => void deleteSale(s.id)}>Delete</Button>
+                    </div>
                   )}
                 </td>
               </tr>
@@ -416,6 +491,72 @@ export default function SalesForm({
           <EmptyState message="No sales recorded yet." />
         )}
       </Card>
+
+      <Modal open={!!editingSale} title="Edit sale" onClose={() => setEditingSale(null)} wide>
+        {editingSale && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <Field label="Party" required>
+                <Select value={editPartyId} onChange={(e) => setEditPartyId(e.target.value ? Number(e.target.value) : '')}>
+                  <option value="">— select party —</option>
+                  {gtParties.map((party) => <option key={party.id} value={party.id}>{party.name}</option>)}
+                </Select>
+              </Field>
+              <Field label="Invoice No." required>
+                <Input value={editInvoiceNumber} onChange={(e) => setEditInvoiceNumber(e.target.value)} />
+              </Field>
+              <Field label="Date" required>
+                <Input type="date" value={editDate} onChange={(e) => setEditDate(e.target.value)} />
+              </Field>
+              <Field label="Add a stock lot">
+                <Select value={editAddLotId} onChange={(e) => e.target.value && addSaleEditLot(Number(e.target.value))}>
+                  <option value="">— select lot —</option>
+                  {editLots.filter((row) => !editLines.has(row.id)).map((row) => (
+                    <option key={row.id} value={row.id}>
+                      {row.brand_name} · {row.container_code} · {row.count_code} · {row.branch_name} · {row.storage_name} ({fmtPcs(row.qty_pcs)} pcs)
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+              <Field label="Notes" className="md:col-span-2">
+                <TextArea value={editNotes} onChange={(e) => setEditNotes(e.target.value)} />
+              </Field>
+            </div>
+            <Table headers={['Brand', 'Container', 'Count', 'Branch / storage', 'Available after restore', 'Qty (pcs)', '']}>
+              {editSaleEntries.map((line) => (
+                <tr key={line.id}>
+                  <td className="px-3 py-2">{line.row.brand_name}</td>
+                  <td className="px-3 py-2 font-mono text-xs">{line.row.container_code}</td>
+                  <td className="px-3 py-2">{line.row.count_code}</td>
+                  <td className="px-3 py-2 text-xs">{line.row.branch_name} / {line.row.storage_name}</td>
+                  <td className="px-3 py-2 text-xs">{fmtPcs(line.max)} pcs</td>
+                  <td className="px-3 py-2">
+                    <Input
+                      type="number"
+                      min="1"
+                      max={line.max}
+                      step="1"
+                      value={line.qty}
+                      onChange={(e) => changeSaleEditLine(line.id, 'qty', e.target.value)}
+                      className="w-24"
+                    />
+                  </td>
+                  <td className="px-3 py-2">
+                    <Button variant="ghost" size="sm" onClick={() => changeSaleEditLine(line.id, 'remove')}>Remove</Button>
+                  </td>
+                </tr>
+              ))}
+            </Table>
+            {editSaleInvalid && <p className="text-xs font-semibold text-red-600">Add at least one lot and keep each quantity within available stock.</p>}
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setEditingSale(null)}>Cancel</Button>
+              <Button onClick={() => void saveSaleEdit()} disabled={busy || editSaleInvalid || !editPartyId || !editDate || !editInvoiceNumber.trim()}>
+                {busy ? 'Saving…' : 'Save changes'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

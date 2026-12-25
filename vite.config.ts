@@ -6,8 +6,8 @@ import { readFileSync } from 'node:fs'
 // via tsconfig.electron.json into dist-electron/.
 //
 // VITE_APP_VERSION is baked in at build time from package.json so the client's
-// update check (src/services/updateChecker.ts) compares its own version against
-// the server's /health version using real values instead of 'unknown'.
+// update check (src/services/updateChecker.ts) compares its version against the
+// latest client installer returned by the server's GitHub release check.
 const appVersion = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version || '0.0.0'
 
 export default defineConfig({

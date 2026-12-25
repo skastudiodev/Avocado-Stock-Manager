@@ -15,6 +15,7 @@ import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
 import { fmtPcs, fmtDec, parseCount, piecesTo4kgBoxes } from '../services/conversions'
 import type { InventoryRow, MtPurchaseOrder, PoLineRow } from '../types/inventory'
+import { useAuth } from '../services/authStore'
 
 export default function ModernTradeGrnForm({
   masters,
@@ -24,6 +25,7 @@ export default function ModernTradeGrnForm({
   onSaved: () => void
 }) {
   const toast = useToast()
+  const isAdmin = useAuth((s) => s.user?.role === 'ADMIN')
   const { busy, run } = useAsyncAction()
   const { data: pos, refresh: refreshPos } = useReload<MtPurchaseOrder[]>(
     () => call(window.api.po.list({})),
@@ -45,6 +47,14 @@ export default function ModernTradeGrnForm({
   // Multi-lot selection: inventoryId -> qty string ('' = full balance).
   // Numeric counts are entered in 4 kg boxes; MIX is entered in pcs.
   const [selected, setSelected] = useState<Map<number, string>>(new Map())
+  const [editingPo, setEditingPo] = useState<MtPurchaseOrder | null>(null)
+  const [editPoNumber, setEditPoNumber] = useState('')
+  const [editPoInvoice, setEditPoInvoice] = useState('')
+  const [editPoPartyId, setEditPoPartyId] = useState<number | ''>('')
+  const [editPoDate, setEditPoDate] = useState('')
+  const [editPoLines, setEditPoLines] = useState<Map<number, { row: InventoryRow; qty: string }>>(new Map())
+  const [editPoOriginalQty, setEditPoOriginalQty] = useState<Map<number, number>>(new Map())
+  const [editPoAddLotId, setEditPoAddLotId] = useState('')
 
   // ---- GRN modal state
   const [grnPo, setGrnPo] = useState<MtPurchaseOrder | null>(null)
@@ -247,6 +257,97 @@ export default function ModernTradeGrnForm({
     }
   }
 
+  async function openPoEdit(po: MtPurchaseOrder) {
+    try {
+      const lines = await call(window.api.po.lines(po.id)) as PoLineRow[]
+      const originals = new Map<number, number>()
+      const editableLines = new Map<number, { row: InventoryRow; qty: string }>()
+      for (const line of lines) {
+        if (!line.inventory_id) throw new Error(`Stock row for ${line.container_code} / ${line.count_code} is missing.`)
+        const row: InventoryRow = {
+          id: line.inventory_id,
+          brand_id: line.brand_id,
+          container_id: line.container_id,
+          branch_id: line.branch_id,
+          storage_location_id: line.storage_location_id,
+          count_code: line.count_code,
+          pack_type: line.pack_type,
+          qty_pcs: line.available_pcs ?? 0,
+          status: (line.available_pcs ?? 0) > 0 ? 'ACTIVE' : 'EXHAUSTED',
+          brand_name: line.brand_name,
+          container_code: line.container_code,
+          branch_code: line.branch_code,
+          storage_name: line.storage_name,
+        }
+        originals.set(line.inventory_id, line.dispatched_pcs)
+        editableLines.set(line.inventory_id, { row, qty: String(line.dispatched_pcs) })
+      }
+      setEditingPo(po)
+      setEditPoNumber(po.po_number)
+      setEditPoInvoice(po.invoice_number ?? '')
+      setEditPoPartyId(po.party_id)
+      setEditPoDate(lines[0]?.movement_date ?? po.created_at.slice(0, 10))
+      setEditPoLines(editableLines)
+      setEditPoOriginalQty(originals)
+      setEditPoAddLotId('')
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not load PO details.')
+    }
+  }
+
+  const editPoLots = useMemo(() => {
+    const byId = new Map((inventory ?? []).map((row) => [row.id, row]))
+    editPoLines.forEach(({ row }) => byId.set(row.id, row))
+    return [...byId.values()]
+  }, [inventory, editPoLines])
+
+  function addPoEditLot(id: number) {
+    const row = editPoLots.find((candidate) => candidate.id === id)
+    if (!row) return
+    setEditPoLines((current) => new Map(current).set(id, { row, qty: '' }))
+    setEditPoAddLotId('')
+  }
+
+  function changePoEditLine(id: number, field: 'qty' | 'remove', value?: string) {
+    setEditPoLines((current) => {
+      const next = new Map(current)
+      if (field === 'remove') next.delete(id)
+      else {
+        const line = next.get(id)
+        if (line) next.set(id, { ...line, qty: value ?? '' })
+      }
+      return next
+    })
+  }
+
+  const editPoEntries = [...editPoLines.entries()].map(([id, line]) => {
+    const quantity = Math.round(Number(line.qty))
+    return { id, ...line, quantity, max: line.row.qty_pcs + (editPoOriginalQty.get(id) ?? 0) }
+  })
+  const editPoInvalid = editPoEntries.length === 0 || editPoEntries.some(
+    (line) => !Number.isInteger(line.quantity) || line.quantity <= 0 || line.quantity > line.max,
+  )
+
+  async function savePoEdit() {
+    if (!editingPo || !editPoNumber.trim() || !editPoPartyId || !editPoDate || editPoInvalid) {
+      toast('error', 'Complete the PO number, party, date, and valid lot quantities.')
+      return
+    }
+    await run(async () => {
+      await call(window.api.po.update(editingPo.id, {
+        po_number: editPoNumber.trim(),
+        invoice_number: editPoInvoice.trim() || null,
+        party_id: editPoPartyId,
+        movement_date: editPoDate,
+        lines: editPoEntries.map((line) => ({ inventory_id: line.id, qty_pcs: line.quantity })),
+      }))
+      setEditingPo(null)
+      refreshPos()
+      refreshInv()
+      onSaved()
+    }, 'Purchase order updated.')
+  }
+
   async function saveGrn() {
     if (!grnPo) return
     if (!grnBalanced) {
@@ -425,10 +526,17 @@ export default function ModernTradeGrnForm({
                 <td className="px-3 py-2 text-xs text-slate-500">{po.created_at.slice(0, 10)}</td>
                 <td className="px-3 py-2 text-right">
                   <div className="flex items-center gap-2 justify-end">
+                    {isAdmin && (
+                      <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">
+                        Edit
+                      </Button>
+                    )}
                     <Button variant="secondary" onClick={() => openGrn(po)}>Reconcile GRN</Button>
-                    <Button variant="danger" onClick={() => deletePo(po.id)} className="px-2 py-1 text-xs">
-                      Delete
-                    </Button>
+                    {isAdmin && (
+                      <Button variant="danger" onClick={() => deletePo(po.id)} className="px-2 py-1 text-xs">
+                        Delete
+                      </Button>
+                    )}
                   </div>
                 </td>
               </tr>
@@ -438,6 +546,75 @@ export default function ModernTradeGrnForm({
           <EmptyState message="No POs are awaiting GRN reconciliation." />
         )}
       </Card>
+
+      <Modal open={!!editingPo} title={`Edit PO ${editingPo?.po_number ?? ''}`} onClose={() => setEditingPo(null)} wide>
+        {editingPo && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+              <Field label="PO number" required>
+                <Input value={editPoNumber} onChange={(e) => setEditPoNumber(e.target.value)} />
+              </Field>
+              <Field label="Invoice number">
+                <Input value={editPoInvoice} onChange={(e) => setEditPoInvoice(e.target.value)} />
+              </Field>
+              <Field label="MT party" required>
+                <Select value={editPoPartyId} onChange={(e) => setEditPoPartyId(e.target.value ? Number(e.target.value) : '')}>
+                  <option value="">— select party —</option>
+                  {mtParties.map((party) => <option key={party.id} value={party.id}>{party.name}</option>)}
+                </Select>
+              </Field>
+              <Field label="Dispatch date" required>
+                <Input type="date" value={editPoDate} onChange={(e) => setEditPoDate(e.target.value)} />
+              </Field>
+              <Field label="Add a stock lot" className="md:col-span-2">
+                <Select value={editPoAddLotId} onChange={(e) => e.target.value && addPoEditLot(Number(e.target.value))}>
+                  <option value="">— select lot —</option>
+                  {editPoLots.filter((row) => !editPoLines.has(row.id)).map((row) => (
+                    <option key={row.id} value={row.id}>
+                      {row.brand_name} · {row.container_code} · {row.count_code} · {row.branch_code} · {row.storage_name} ({fmtPcs(row.qty_pcs)} pcs)
+                    </option>
+                  ))}
+                </Select>
+              </Field>
+            </div>
+            <Table headers={['Brand', 'Container', 'Count', 'Branch / storage', 'Available after restore', 'Dispatch qty (pcs)', '']}>
+              {editPoEntries.map((line) => (
+                <tr key={line.id}>
+                  <td className="px-3 py-2">{line.row.brand_name}</td>
+                  <td className="px-3 py-2 font-mono text-xs">{line.row.container_code}</td>
+                  <td className="px-3 py-2">{line.row.count_code}</td>
+                  <td className="px-3 py-2 text-xs">{line.row.branch_code} / {line.row.storage_name}</td>
+                  <td className="px-3 py-2 text-xs">{fmtPcs(line.max)} pcs</td>
+                  <td className="px-3 py-2">
+                    <Input
+                      type="number"
+                      min="1"
+                      max={line.max}
+                      step="1"
+                      value={line.qty}
+                      onChange={(e) => changePoEditLine(line.id, 'qty', e.target.value)}
+                      className="w-24"
+                    />
+                  </td>
+                  <td className="px-3 py-2">
+                    <Button variant="ghost" size="sm" onClick={() => changePoEditLine(line.id, 'remove')}>Remove</Button>
+                  </td>
+                </tr>
+              ))}
+            </Table>
+            {editPoInvalid && <p className="text-xs font-semibold text-red-600">Add at least one lot and keep dispatch quantities within stock.</p>}
+            <div className="rounded border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              Editing is available only while this PO is awaiting GRN reconciliation. The original dispatch is reversed and re-applied atomically.
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setEditingPo(null)}>Cancel</Button>
+              <Button onClick={() => void savePoEdit()} disabled={busy || editPoInvalid || !editPoNumber.trim() || !editPoPartyId || !editPoDate}>
+                {busy ? 'Saving…' : 'Save changes'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       <Modal open={!!grnPo} title={`GRN for ${grnPo?.po_number ?? ''}`} onClose={() => setGrnPo(null)} wide>
         {grnPo && (

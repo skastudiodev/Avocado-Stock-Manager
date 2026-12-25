@@ -35,18 +35,30 @@ type NoteDetail = TransferNote & { lines: TransferNoteLine[]; photos: TransferNo
 /** Loads and renders a stored transfer-note photo (async URL). */
 function NotePhoto({ noteId, filename, onRemove }: { noteId: number; filename: string; onRemove?: () => void }) {
   const [url, setUrl] = useState<string | null>(null)
+  const [loadError, setLoadError] = useState(false)
   useEffect(() => {
     let alive = true
-    void window.api.stock.getPhoto(noteId, filename).then((u) => alive && setUrl(u))
+    let objectUrl: string | null = null
+    setUrl(null)
+    setLoadError(false)
+    void window.api.stock.getPhoto(noteId, filename).then((u) => {
+      objectUrl = u
+      if (alive) setUrl(u)
+      else URL.revokeObjectURL(u)
+    }).catch(() => {
+      if (alive) setLoadError(true)
+    })
     return () => {
       alive = false
+      if (objectUrl) URL.revokeObjectURL(objectUrl)
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [noteId, filename])
+  if (loadError) return <p className="text-sm text-red-600">Unable to load this transfer note image.</p>
   if (!url) return <div className="h-32 w-full animate-pulse rounded-lg bg-slate-100" />
   return (
     <div className="overflow-hidden rounded-lg border border-slate-200">
-      <img src={url} alt="transfer note" className="max-h-52 w-full object-contain bg-slate-100" />
+      <img src={url} alt="transfer note" onError={() => setLoadError(true)} className="max-h-52 w-full object-contain bg-slate-100" />
       {onRemove && (
         <div className="flex items-center justify-between gap-2 border-t border-slate-200 px-2 py-1.5 text-[11px] text-slate-500">
           <span className="truncate">{filename}</span>
@@ -740,6 +752,12 @@ export default function TransferForm({
                     <Button variant="ghost" size="sm" onClick={() => printNote(n)} title="Download / print this transfer note">
                       🖨 Note
                     </Button>
+                    {isAdmin && n.status !== 'CANCELLED' && (
+                      <Button variant="ghost" size="sm" onClick={() => openEdit(n)}>Edit</Button>
+                    )}
+                    {isAdmin && (n.status === 'IN_TRANSIT' || n.status === 'ON_HOLD') && (
+                      <Button variant="danger" size="sm" onClick={() => void cancelNote(n)}>Void</Button>
+                    )}
                   </div>
                 </td>
               </tr>
@@ -829,6 +847,7 @@ export default function TransferForm({
               ) : (
                 <p className="text-sm text-slate-500">No photo attached yet.</p>
               )}
+              <p className="mt-1 text-xs text-slate-500">Photos are automatically deleted after 30 days.</p>
             </div>
 
             <div className="flex flex-wrap justify-between gap-2">
@@ -836,6 +855,16 @@ export default function TransferForm({
                 🖨 Download / print note
               </Button>
               <div className="flex flex-wrap gap-2">
+                {isAdmin && activeNote.status !== 'CANCELLED' && (
+                  <Button variant="ghost" onClick={() => { const note = activeNote; setActiveNote(null); openEdit(note); }}>
+                    Edit details
+                  </Button>
+                )}
+                {isAdmin && (activeNote.status === 'IN_TRANSIT' || activeNote.status === 'ON_HOLD') && (
+                  <Button variant="danger" onClick={() => void cancelNote(activeNote)} disabled={busy}>
+                    Void note
+                  </Button>
+                )}
                 {activeNote.status === 'IN_TRANSIT' && (
                   <>
                     <Button variant="secondary" onClick={() => { setActiveNote(null); void openConfirm(activeNote); }}>
@@ -1052,9 +1081,11 @@ export default function TransferForm({
               <TextArea value={editingNote.notes ?? ''} onChange={(e) => setEditingNote({ ...editingNote, notes: e.target.value })} />
             </Field>
             <div className="flex justify-between">
-              <Button variant="danger" onClick={() => { const n = editingNote; setEditingNote(null); void cancelNote(n); }} disabled={busy}>
-                Void this note
-              </Button>
+              {(editingNote.status === 'IN_TRANSIT' || editingNote.status === 'ON_HOLD') && (
+                <Button variant="danger" onClick={() => { const n = editingNote; setEditingNote(null); void cancelNote(n); }} disabled={busy}>
+                  Void this note
+                </Button>
+              )}
               <Button onClick={submitEdit} disabled={busy}>{busy ? 'Saving…' : 'Save changes'}</Button>
             </div>
           </div>

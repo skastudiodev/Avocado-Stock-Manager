@@ -3,7 +3,7 @@
 //
 // main.ts previously referenced an undefined `pkg` in the /health handler, so
 // /health threw a ReferenceError and every consumer of it (installer health
-// loop, launcher idempotency probe, client update check) silently failed.
+// loop, launcher idempotency probe, and release-version status check) silently failed.
 // Version resolution now happens once, here.
 //
 // Order:

@@ -382,37 +382,39 @@ function removeService(): void {
 // ---------------------------------------------------------------------------
 // updates
 // ---------------------------------------------------------------------------
-interface ReleaseManifest {
-  client?: { version: string; url: string };
-  server?: { version: string; url: string };
-  generated_at?: string;
-}
-
 async function checkForUpdates(): Promise<void> {
   try {
-    const res = await fetch('https://raw.githubusercontent.com/skastudiodev/avocado-stock-server/master/latest.json');
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const manifest = (await res.json()) as ReleaseManifest;
-    const latest = manifest?.server?.version;
-    const url = manifest?.server?.url;
-    if (!latest) throw new Error('no server version in manifest');
-    const running = await fetch('http://127.0.0.1:3001/api/version')
-      .then((r) => r.json())
-      .then((j) => (j as { data?: { current?: string } })?.data?.current)
-      ?? '0.0.0';
-    const outOfDate = latest !== running;
+    const res = await fetch('http://127.0.0.1:3001/api/version?refresh=1');
+    if (!res.ok) throw new Error(`Local version check returned HTTP ${res.status}`);
+    const payload = await res.json() as {
+      data?: {
+        current?: string;
+        latest?: string | null;
+        updateAvailable?: boolean;
+        downloadUrl?: string | null;
+        lastError?: string | null;
+      };
+    };
+    const status = payload.data;
+    const latest = status?.latest;
+    const running = status?.current ?? '0.0.0';
+    const url = status?.downloadUrl ?? null;
+    if (!latest) throw new Error(status?.lastError || 'No latest server release is available.');
+    const outOfDate = status?.updateAvailable === true;
     void (statusWindow?.webContents?.send?.('gw-update', { latest, running, outOfDate, url }));
-    if (outOfDate && url) {
+    if (outOfDate) {
       const choice = await new Promise<boolean>((resolve) => {
         dialog.showMessageBox({
           type: 'info',
           title: 'Update available',
           message: `Avocado Stock Server v${latest} is available (running v${running}).`,
-          detail: 'Download and run the installer now? A SQLite backup will be taken before the update.',
-          buttons: ['Download installer', 'Later'],
+          detail: url
+            ? 'Download the installer now? A SQLite backup will be taken before the update.'
+            : 'The latest release has no server installer asset yet.',
+          buttons: [url ? 'Download installer' : 'OK', 'Later'],
         }).then(({ response }) => resolve(response === 0));
       });
-      if (choice) {
+      if (choice && url) {
         void shell.openExternal(url);
       }
     } else if (!outOfDate) {

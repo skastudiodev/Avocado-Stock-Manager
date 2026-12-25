@@ -180,6 +180,7 @@ export interface StockApi {
     }): Promise<IpcResult<MutationAck>>
     list(filters: StockFilters): Promise<IpcResult<MtPurchaseOrder[]>>
     lines(poId: number): Promise<IpcResult<PoLineRow[]>>
+    update(poId: number, input: PoDispatchInput): Promise<IpcResult<MutationAck>>
     /** Delete a DISPATCHED PO (not yet GRN'd) and restore its stock. */
     delete(poId: number): Promise<IpcResult<MutationAck & { restoredLines: PoLineRow[] }>>
   }
