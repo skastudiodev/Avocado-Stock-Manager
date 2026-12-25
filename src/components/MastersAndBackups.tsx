@@ -3,7 +3,8 @@
 // count sizes; manual backup button, backup list, DB path, reconcile check.
 // ============================================================================
 
-import { useState } from 'react'
+import { useState, type ChangeEvent } from 'react'
+import * as XLSX from 'xlsx'
 import { call } from '../lib/api'
 import {
   Badge, Button, Card, Field, Input, Modal, Select, Table, TextArea,
@@ -11,7 +12,7 @@ import {
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { CHANNEL_LABELS, linePieces } from '../services/ledgerService'
-import type { BackupInfo, Channel, ReconcileResult } from '../types/api'
+import type { BackupInfo, Channel, PartyImportResult, PartyImportRow, ReconcileResult } from '../types/api'
 import type { StorageType, PackType } from '../types/inventory'
 
 type MasterTab = 'brands' | 'branches' | 'storage' | 'parties' | 'counts' | 'backups'
@@ -491,6 +492,11 @@ function StorageTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
 
 function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => void }) {
   const { busy, run } = useAsyncAction()
+  const [importRows, setImportRows] = useState<PartyImportRow[]>([])
+  const [importFileName, setImportFileName] = useState('')
+  const [importError, setImportError] = useState('')
+  const [importResult, setImportResult] = useState<PartyImportResult | null>(null)
+  const [readingImport, setReadingImport] = useState(false)
   const [editing, setEditing] = useState<{
     id?: number
     name: string
@@ -524,8 +530,145 @@ function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
 
   const channelTone = { MT: 'blue', GT: 'green', TWO_NO: 'amber' } as const
 
+  function downloadTemplate() {
+    const sheet = XLSX.utils.aoa_to_sheet([['Party Name', 'Channel', 'Branch']])
+    sheet['!cols'] = [{ wch: 36 }, { wch: 16 }, { wch: 20 }]
+    const workbook = XLSX.utils.book_new()
+    XLSX.utils.book_append_sheet(workbook, sheet, 'Parties')
+    XLSX.writeFile(workbook, 'party-import-template.xlsx')
+  }
+
+  async function readImportFile(event: ChangeEvent<HTMLInputElement>) {
+    const file = event.currentTarget.files?.[0]
+    event.currentTarget.value = ''
+    if (!file) return
+
+    setReadingImport(true)
+    setImportFileName(file.name)
+    setImportRows([])
+    setImportError('')
+    setImportResult(null)
+    try {
+      const workbook = XLSX.read(await file.arrayBuffer(), { type: 'array' })
+      const firstSheet = workbook.SheetNames[0]
+      if (!firstSheet) throw new Error('The selected file does not contain a worksheet.')
+      const matrix = XLSX.utils.sheet_to_json<unknown[]>(workbook.Sheets[firstSheet], {
+        header: 1,
+        defval: '',
+        raw: false,
+      })
+      const headers = (matrix[0] ?? []).map((cell) =>
+        String(cell ?? '').replace(/^\uFEFF/, '').trim().toLowerCase(),
+      )
+      const columns = {
+        name: headers.indexOf('party name'),
+        channel: headers.indexOf('channel'),
+        branch: headers.indexOf('branch'),
+      }
+      const missingHeaders = [
+        columns.name < 0 ? 'Party Name' : '',
+        columns.channel < 0 ? 'Channel' : '',
+        columns.branch < 0 ? 'Branch' : '',
+      ].filter(Boolean)
+      if (missingHeaders.length) {
+        throw new Error(`Missing required column(s): ${missingHeaders.join(', ')}.`)
+      }
+
+      const branchCodes = new Map(masters.branches.map((branch) => [branch.code.trim().toUpperCase(), branch.code]))
+      const channelAliases: Record<string, Channel> = {
+        GT: 'GT',
+        MT: 'MT',
+        '2NO': 'TWO_NO',
+        TWO_NO: 'TWO_NO',
+      }
+      const rows: PartyImportRow[] = []
+      const errors: string[] = []
+      for (let index = 1; index < matrix.length; index++) {
+        const cells = matrix[index] ?? []
+        if (!cells.some((cell) => String(cell ?? '').trim())) continue
+        const rowNumber = index + 1
+        const name = String(cells[columns.name] ?? '').trim()
+        const rawChannel = String(cells[columns.channel] ?? '').trim().toUpperCase()
+        const channel = channelAliases[rawChannel]
+        const enteredBranch = String(cells[columns.branch] ?? '').trim().toUpperCase()
+        const branchCode = enteredBranch ? branchCodes.get(enteredBranch) : ''
+
+        if (!name) errors.push(`Row ${rowNumber}: Party Name is required.`)
+        if (name.length > 200) errors.push(`Row ${rowNumber}: Party Name must be 200 characters or fewer.`)
+        if (!channel) errors.push(`Row ${rowNumber}: Channel must be GT, MT, or 2NO.`)
+        if (enteredBranch && !branchCode) errors.push(`Row ${rowNumber}: Branch code "${enteredBranch}" was not found.`)
+        if (name && name.length <= 200 && channel && (!enteredBranch || branchCode)) {
+          rows.push({ row_number: rowNumber, name, channel, branch_code: branchCode ?? '' })
+        }
+      }
+
+      if (errors.length) {
+        setImportError(`${errors.slice(0, 12).join(' ')}${errors.length > 12 ? ` (+${errors.length - 12} more)` : ''}`)
+      } else if (!rows.length) {
+        setImportError('No party rows found. Add data below the template header and try again.')
+      } else {
+        setImportRows(rows)
+      }
+    } catch (error) {
+      setImportError(error instanceof Error ? error.message : String(error))
+    } finally {
+      setReadingImport(false)
+    }
+  }
+
+  async function importParties() {
+    const rows = importRows
+    await run(async () => {
+      const result = await call(window.api.parties.import(rows))
+      setImportResult(result)
+      setImportRows([])
+      onSaved()
+    }, 'Party import complete. Review the summary below.')
+  }
+
   return (
-    <Card title="Parties" actions={<Button variant="secondary" onClick={() => setEditing({ name: '', channel: 'GT', default_branch_id: '' })}>＋ New party</Button>}>
+    <Card
+      title="Parties"
+      actions={
+        <div className="flex flex-wrap justify-end gap-2">
+          <Button variant="ghost" onClick={downloadTemplate}>Download template</Button>
+          <label className={`cursor-pointer rounded-lg border border-avocado-300 bg-white px-3 py-2 text-sm font-semibold text-avocado-700 hover:bg-avocado-50 ${readingImport || busy ? 'pointer-events-none opacity-50' : ''}`}>
+            {readingImport ? 'Reading…' : 'Import file'}
+            <input
+              type="file"
+              accept=".xlsx,.xls,.csv"
+              className="sr-only"
+              disabled={readingImport || busy}
+              onChange={(event) => void readImportFile(event)}
+            />
+          </label>
+          <Button variant="secondary" onClick={() => setEditing({ name: '', channel: 'GT', default_branch_id: '' })}>＋ New party</Button>
+        </div>
+      }
+    >
+      <div className="mb-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+        Import an Excel or CSV sheet with <b>Party Name</b>, <b>Channel</b>, and <b>Branch</b> columns.
+        Use GT, MT, or 2NO for Channel and the Branch Code shown in Branches; leave Branch blank when no default is needed.
+        Existing or repeated party names are skipped and reported.
+      </div>
+      {(importFileName || importResult) && (
+        <div className={`mb-3 rounded-lg p-3 text-sm ${importError ? 'bg-red-50 text-red-800' : 'bg-emerald-50 text-emerald-800'}`}>
+          {importFileName && <p className="font-semibold">{importFileName}</p>}
+          {importError && <p>{importError}</p>}
+          {importRows.length > 0 && (
+            <div className="mt-2 flex items-center justify-between gap-3">
+              <span>{importRows.length.toLocaleString()} valid party rows ready to import.</span>
+              <Button onClick={() => void importParties()} disabled={busy}>Import {importRows.length.toLocaleString()} parties</Button>
+            </div>
+          )}
+          {importResult && (
+            <p>
+              Imported {importResult.imported.toLocaleString()} parties; skipped {importResult.skipped_duplicates.toLocaleString()} duplicates
+              {importResult.duplicate_names.length > 0 && ` (${importResult.duplicate_names.join(', ')}${importResult.skipped_duplicates > importResult.duplicate_names.length ? ', …' : ''})`}.
+            </p>
+          )}
+        </div>
+      )}
       <Table headers={['Party', 'Channel', 'Default branch', 'Last used branch', '']}>
         {masters.parties.map((p) => (
           <tr key={p.id} className="hover:bg-slate-50">

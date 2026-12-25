@@ -9,6 +9,25 @@ import { getDb } from '../db/database.js';
 import { isValidCountCode } from '../services/conversions.js';
 import type { Brand, Branch, StorageLocation, Party, Channel, CountSize, Container, MasterInput } from '../types/inventory.js';
 
+const partyImportSchema = z.object({
+  parties: z.array(z.object({
+    row_number: z.number().int().positive(),
+    name: z.string().max(200),
+    channel: z.string().max(20),
+    branch_code: z.string().max(64),
+  })).max(5000),
+});
+
+function normalizePartyChannel(value: string): Channel | null {
+  switch (value.trim().toUpperCase()) {
+    case 'GT': return 'GT';
+    case 'MT': return 'MT';
+    case '2NO':
+    case 'TWO_NO': return 'TWO_NO';
+    default: return null;
+  }
+}
+
 export async function mastersRoutes(app: FastifyInstance) {
   // ---- Brands ----
   app.get('/api/masters/brands', { preHandler: [authenticate, anyAuth] }, async (req, reply) => {
@@ -143,6 +162,83 @@ export async function mastersRoutes(app: FastifyInstance) {
       ORDER BY p.name`
     ).all() as Party[];
     return reply.send({ ok: true, data: parties });
+  });
+
+  app.post('/api/masters/parties/import', {
+    preHandler: [authenticate, operatorOrAdmin],
+  }, async (req, reply) => {
+    const parsed = partyImportSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({
+        ok: false,
+        error: `Invalid party import: ${parsed.error.issues.map((issue) => issue.message).join('; ')}`,
+      });
+    }
+    if (parsed.data.parties.length === 0) {
+      return reply.code(400).send({ ok: false, error: 'The import file contains no party rows.' });
+    }
+
+    const db = getDb();
+    const branchIds = new Map(
+      (db.prepare(`SELECT id, code FROM branches`).all() as Array<{ id: number; code: string }>)
+        .map((branch) => [branch.code.trim().toUpperCase(), branch.id]),
+    );
+    const knownNames = new Set(
+      (db.prepare(`SELECT name FROM parties`).all() as Array<{ name: string }>)
+        .map((party) => party.name.toLocaleLowerCase()),
+    );
+    const candidates: Array<{ name: string; channel: Channel; branchId: number | null }> = [];
+    const duplicateNames: string[] = [];
+    const errors: string[] = [];
+
+    for (const row of parsed.data.parties) {
+      const name = row.name.trim();
+      const channel = normalizePartyChannel(row.channel);
+      const branchCode = row.branch_code.trim().toUpperCase();
+      const branchId = branchCode ? branchIds.get(branchCode) : null;
+      if (!name) errors.push(`Row ${row.row_number}: Party Name is required.`);
+      if (!channel) errors.push(`Row ${row.row_number}: Channel must be GT, MT, or 2NO.`);
+      if (branchCode && branchId === undefined) errors.push(`Row ${row.row_number}: Branch code "${branchCode}" was not found.`);
+      if (!name || !channel || (branchCode && branchId === undefined)) continue;
+
+      const key = name.toLocaleLowerCase();
+      if (knownNames.has(key)) {
+        duplicateNames.push(name);
+        continue;
+      }
+      knownNames.add(key);
+      candidates.push({ name, channel, branchId: branchId ?? null });
+    }
+
+    if (errors.length > 0) {
+      return reply.code(400).send({
+        ok: false,
+        error: `No parties were imported. Fix these rows and try again: ${errors.slice(0, 20).join(' ')}` +
+          (errors.length > 20 ? ` (+${errors.length - 20} more errors)` : ''),
+      });
+    }
+
+    const insertParty = db.prepare(
+      `INSERT INTO parties (name, channel, default_branch_id) VALUES (?, ?, ?) ON CONFLICT(name) DO NOTHING`,
+    );
+    let imported = 0;
+    const insertAll = db.transaction(() => {
+      for (const party of candidates) {
+        const result = insertParty.run(party.name, party.channel, party.branchId);
+        if (result.changes > 0) imported += 1;
+        else duplicateNames.push(party.name);
+      }
+    });
+    insertAll();
+
+    return reply.send({
+      ok: true,
+      data: {
+        imported,
+        skipped_duplicates: duplicateNames.length,
+        duplicate_names: duplicateNames.slice(0, 20),
+      },
+    });
   });
 
   app.post('/api/masters/parties', {

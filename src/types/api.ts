@@ -3,7 +3,7 @@
 // electron-bound modules into the renderer graph).
 import type {
   AvailableContainer, Brand, Branch, BulkTransferInput, Container, CountSize,
-  ImportInput, InventoryRow, IpcResult, MasterInput, MtPurchaseOrder, Party,
+  ImportInput, InventoryRow, IpcResult, MasterInput, MtPurchaseOrder, Party, Channel,
   PoDispatchInput, PoLineRow, SaleInput, StockFilters, StockMovement,
   StorageLocation,
   TransferHistoryRow, TransferInput, WastageInput,
@@ -17,6 +17,19 @@ export interface PartyBranchHint {
   branch_id: number | null
   storage_location_id: number | null
   source: 'default' | 'recent' | null
+}
+
+export interface PartyImportRow {
+  row_number: number
+  name: string
+  channel: Channel
+  branch_code: string
+}
+
+export interface PartyImportResult {
+  imported: number
+  skipped_duplicates: number
+  duplicate_names: string[]
 }
 
 export interface MutationAck {
@@ -94,6 +107,7 @@ export interface StockApi {
   parties: {
     list(): Promise<IpcResult<Party[]>>
     upsert(input: MasterInput & { default_branch_id?: number | null }): Promise<IpcResult<Party>>
+    import(parties: PartyImportRow[]): Promise<IpcResult<PartyImportResult>>
     remove(id: number): Promise<IpcResult<undefined>>
     branchHint(partyId: number): Promise<IpcResult<PartyBranchHint>>
     /** Branch ids where this party operates (default + last + movement history). */

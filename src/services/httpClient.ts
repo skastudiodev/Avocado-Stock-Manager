@@ -4,6 +4,7 @@
 // ============================================================================
 
 import { getServerUrl, getToken, setToken, clearToken } from './authStore';
+import type { PartyImportResult, PartyImportRow } from '../types/api';
 
 type RequestInitEx = RequestInit & { params?: Record<string, string | number | boolean | null | undefined> };
 
@@ -111,6 +112,11 @@ class HttpClient {
   parties = {
     list: () => this.request<{ ok: true; data: any[] }>('/api/masters/parties'),
     upsert: (input: any) => this.request<{ ok: true; data: any }>('/api/masters/parties', { method: 'POST', body: JSON.stringify(input) }),
+    import: (parties: PartyImportRow[]) =>
+      this.request<{ ok: true; data: PartyImportResult }>(
+        '/api/masters/parties/import',
+        { method: 'POST', body: JSON.stringify({ parties }) },
+      ),
     remove: (id: number) => this.request<{ ok: true }>(`/api/masters/parties/${id}`, { method: 'DELETE' }),
     branchHint: (partyId: number) => this.request<{ ok: true; data: any }>(`/api/masters/parties/${partyId}/branch-hint`),
     branches: (partyId: number) => this.request<{ ok: true; data: number[] }>(`/api/masters/parties/${partyId}/branches`),
@@ -272,6 +278,8 @@ export const legacyApi: any = {
   parties: {
     list: () => apiCall(httpClient.parties.list()),
     upsert: (input: any) => apiCall(httpClient.parties.upsert(input)),
+    import: (parties: PartyImportRow[]) =>
+      apiCall(httpClient.parties.import(parties)),
     remove: (id: number) => apiCallNoData(httpClient.parties.remove(id)),
     branchHint: (partyId: number) => apiCall(httpClient.parties.branchHint(partyId)),
     branches: (partyId: number) => apiCall(httpClient.parties.branches(partyId)),
