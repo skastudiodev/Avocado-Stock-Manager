@@ -1,13 +1,13 @@
 {
-  "generated_at": "2026-12-25T19:48:08Z",
+  "generated_at": "2026-12-25T20:04:56Z",
   "client": {
     "version": "master",
     "url": "https://github.com/skastudiodev/Avocado-Stock-Manager/releases/download/master/Avocado Stock Manager Setup 1.1.0.exe",
-    "sha256": "79bc9a3a517c2f63d5d2c9ce9868e651875dc88457b3e0afc9999bf4df5ae9e0"
+    "sha256": "117e2d39d9c3c4187d2a69fc2e878501ab87236f90e355e1ae1bb8c22a94f75c"
   },
   "server": {
     "version": "master",
     "url": "https://github.com/skastudiodev/Avocado-Stock-Manager/releases/download/master/AvocadoStockServer-1.0.2-Setup.exe",
-    "sha256": "eca13a2b73a4b86d9d533827f7cf96fc964334ad0c0a03f2c910b626a246dc92"
+    "sha256": "6d417f7b8e27679f1f5873d7ba3e756dce05cf2be04ee185684ea9f0dab4f204"
   }
 }
