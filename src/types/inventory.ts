@@ -412,12 +412,12 @@ export interface ConfirmTransferNoteInput {
   }>
 }
 
-/** Resolve the shortfall left on a note: back to origin, or written off as transit damage. */
+/** Resolve the difference left on a note: back to origin, or written off as transit damage. */
 export interface ResolveTransferHoldInput {
   lines: Array<{
     line_id: number
-    resolved_pcs: number
-    disposition: TransferHoldDisposition
+    returned_pcs?: number
+    damaged_pcs?: number
     notes?: string | null
   }>
   movement_date: string
