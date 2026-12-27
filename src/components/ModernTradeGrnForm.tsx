@@ -5,7 +5,7 @@
 //      returns land back on the SAME container/branch/storage under MIX.
 // ============================================================================
 
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { call, today } from '../lib/api'
 import {
   Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table,
@@ -16,6 +16,7 @@ import { storageForBranch } from '../services/ledgerService'
 import { fmtPcs } from '../services/conversions'
 import type { InventoryRow, MtPurchaseOrder, PoLineRow } from '../types/inventory'
 import { useAuth } from '../services/authStore'
+import { httpClient } from '../services/httpClient'
 
 export default function ModernTradeGrnForm({
   masters,
@@ -25,7 +26,8 @@ export default function ModernTradeGrnForm({
   onSaved: () => void
 }) {
   const toast = useToast()
-  const isAdmin = useAuth((s) => s.user?.role === 'ADMIN')
+  const user = useAuth((s) => s.user)
+  const isAdmin = user?.role === 'ADMIN'
   const { busy, run } = useAsyncAction()
   const { data: pos, refresh: refreshPos } = useReload<MtPurchaseOrder[]>(
     () => call(window.api.po.list({})),
@@ -63,6 +65,9 @@ export default function ModernTradeGrnForm({
   const [qcLoss, setQcLoss] = useState('')
   const [returned, setReturned] = useState('')
   const [grnDate, setGrnDate] = useState(today())
+  const [editingGrn, setEditingGrn] = useState(false)
+  const [expandedPoId, setExpandedPoId] = useState<number | null>(null)
+  const [poLineDetails, setPoLineDetails] = useState<Map<number, PoLineRow[]>>(new Map())
 
   const storages = useMemo(() => storageForBranch(masters, branchId || null), [masters, branchId])
 
@@ -223,23 +228,70 @@ export default function ModernTradeGrnForm({
   const sum = nReceived + nQc + nReturned
   const grnBalanced = grnPo ? sum === grnPo.dispatched_pcs : false
 
+  function canEditPo(po: MtPurchaseOrder) {
+    if (isAdmin) return true
+    if (user?.role !== 'OPERATOR' || po.created_by_user_id !== user.id) return false
+    const createdAt = Date.parse(po.created_at)
+    return Number.isFinite(createdAt) && Date.now() - createdAt <= 3 * 24 * 60 * 60 * 1000
+  }
+
+  function canEditGrn(po: MtPurchaseOrder) {
+    if (isAdmin) return true
+    if (user?.role !== 'OPERATOR' || po.received_by_user_id !== user.id || !po.received_at) return false
+    const receivedAt = Date.parse(po.received_at)
+    return Number.isFinite(receivedAt) && Date.now() - receivedAt <= 3 * 24 * 60 * 60 * 1000
+  }
+
   async function openGrn(po: MtPurchaseOrder) {
-    setGrnPo(po)
-    setGrnLines([])
-    setGrnInvoice(po.invoice_number ?? '')
-    setReceived(String(po.dispatched_pcs))
-    setQcLoss('0')
-    setReturned('0')
-    setGrnDate(today())
     try {
-      setGrnLines(await call(window.api.po.lines(po.id)))
-    } catch {
-      setGrnLines([])
+      const lines = await call(window.api.po.lines(po.id))
+      setEditingGrn(false)
+      setGrnPo(po)
+      setGrnLines(lines)
+      setGrnInvoice(po.invoice_number ?? '')
+      setReceived(String(po.dispatched_pcs))
+      setQcLoss('0')
+      setReturned('0')
+      setGrnDate(today())
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not load PO item details.')
+    }
+  }
+
+  async function openGrnEdit(po: MtPurchaseOrder) {
+    try {
+      const lines = await call(window.api.po.lines(po.id))
+      setEditingGrn(true)
+      setGrnPo(po)
+      setGrnLines(lines)
+      setGrnInvoice(po.invoice_number ?? '')
+      setReceived(String(po.received_pcs))
+      setQcLoss(String(po.qc_loss_pcs))
+      setReturned(String(po.returned_pcs))
+      setGrnDate(po.grn_date ?? po.received_at?.slice(0, 10) ?? today())
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not load GRN details.')
+    }
+  }
+
+  async function togglePoLines(po: MtPurchaseOrder) {
+    if (expandedPoId === po.id) {
+      setExpandedPoId(null)
+      return
+    }
+    setExpandedPoId(po.id)
+    if (poLineDetails.has(po.id)) return
+    try {
+      const lines = await call(window.api.po.lines(po.id))
+      setPoLineDetails((current) => new Map(current).set(po.id, lines))
+    } catch (error) {
+      setExpandedPoId(null)
+      toast('error', error instanceof Error ? error.message : 'Could not load PO item details.')
     }
   }
 
   async function deletePo(poId: number) {
-    if (!window.confirm(`Delete PO #${poId}? This will restore all dispatched stock to its origin locations. This cannot be undone.`)) return
+    if (!window.confirm(`Delete PO #${poId}? This reverses its GRN (if present) and restores all dispatched stock to its origin locations. This cannot be undone.`)) return
     try {
       const res = await call(window.api.po.delete(poId))
       toast('success', `PO deleted. Restored ${res.restoredLines?.length ?? 0} lot(s) to stock.`)
@@ -349,24 +401,27 @@ export default function ModernTradeGrnForm({
       return
     }
     await run(async () => {
-      await call(
-        window.api.po.receipt({
-          po_id: grnPo.id,
-          received_pcs: nReceived,
-          qc_loss_pcs: nQc,
-          returned_pcs: nReturned,
-          movement_date: grnDate,
-          invoice_number: grnInvoice.trim() || null,
-        }),
-      )
+      const input = {
+        received_pcs: nReceived,
+        qc_loss_pcs: nQc,
+        returned_pcs: nReturned,
+        movement_date: grnDate,
+        invoice_number: grnInvoice.trim() || null,
+      }
+      if (editingGrn) {
+        await httpClient.po.updateReceipt(grnPo.id, input)
+      } else {
+        await call(window.api.po.receipt({ po_id: grnPo.id, ...input }))
+      }
       setGrnPo(null)
+      setEditingGrn(false)
       refreshPos()
       refreshInv()
       onSaved()
     },
       nReturned > 0
         ? `GRN reconciled — ${fmtPcs(nReturned)} pcs re-entered stock as MIX on container ${grnPo.container_code}.`
-        : 'GRN reconciled.',
+        : editingGrn ? 'GRN correction saved.' : 'GRN reconciled.',
     )
   }
 
@@ -508,29 +563,54 @@ export default function ModernTradeGrnForm({
         {openPos.length ? (
           <Table headers={['PO #', 'Party', 'Brand / Container', 'Count', 'Dispatched', 'Dispatched on', '']}>
             {openPos.map((po) => (
-              <tr key={po.id} className="hover:bg-slate-50">
-                <td className="px-3 py-2 font-mono text-xs font-bold">{po.po_number}</td>
-                <td className="px-3 py-2">{po.party_name}</td>
-                <td className="px-3 py-2 text-xs">{po.brand_name} · {po.container_code}</td>
-                <td className="px-3 py-2">{po.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : po.count_code}</td>
-                <td className="px-3 py-2 font-semibold">{fmtPcs(po.dispatched_pcs)} pcs</td>
-                <td className="px-3 py-2 text-xs text-slate-500">{po.created_at.slice(0, 10)}</td>
-                <td className="px-3 py-2 text-right">
-                  <div className="flex items-center gap-2 justify-end">
-                    {isAdmin && (
-                      <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">
-                        Edit
-                      </Button>
-                    )}
-                    <Button variant="secondary" onClick={() => openGrn(po)}>Reconcile GRN</Button>
-                    {isAdmin && (
-                      <Button variant="danger" onClick={() => deletePo(po.id)} className="px-2 py-1 text-xs">
-                        Delete
-                      </Button>
-                    )}
-                  </div>
-                </td>
-              </tr>
+              <Fragment key={po.id}>
+                <tr className="hover:bg-slate-50">
+                  <td className="px-3 py-2 font-mono text-xs font-bold">
+                    <button type="button" className="text-avocado-700 underline hover:text-avocado-900" onClick={() => void togglePoLines(po)}>
+                      {po.po_number}
+                    </button>
+                  </td>
+                  <td className="px-3 py-2">{po.party_name}</td>
+                  <td className="px-3 py-2 text-xs">{po.brand_name} · {po.container_code}</td>
+                  <td className="px-3 py-2">{po.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : po.count_code}</td>
+                  <td className="px-3 py-2 font-semibold">{fmtPcs(po.dispatched_pcs)} pcs</td>
+                  <td className="px-3 py-2 text-xs text-slate-500">{po.created_at.slice(0, 10)}</td>
+                  <td className="px-3 py-2 text-right">
+                    <div className="flex items-center gap-2 justify-end">
+                      {canEditPo(po) && (
+                        <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">
+                          Edit
+                        </Button>
+                      )}
+                      <Button variant="secondary" onClick={() => void openGrn(po)}>Reconcile GRN</Button>
+                      {isAdmin && (
+                        <Button variant="danger" onClick={() => deletePo(po.id)} className="px-2 py-1 text-xs">
+                          Delete
+                        </Button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+                {expandedPoId === po.id && (
+                  <tr>
+                    <td colSpan={7} className="bg-slate-50 px-4 py-3">
+                      {poLineDetails.has(po.id) ? (
+                        <Table headers={['Brand', 'Container', 'Count', 'Branch / storage', 'Dispatched']}>
+                          {(poLineDetails.get(po.id) ?? []).map((line) => (
+                            <tr key={line.id}>
+                              <td className="px-3 py-2">{line.brand_name}</td>
+                              <td className="px-3 py-2 font-mono text-xs">{line.container_code}</td>
+                              <td className="px-3 py-2">{line.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : line.count_code}</td>
+                              <td className="px-3 py-2 text-xs">{line.branch_code} · {line.storage_name}</td>
+                              <td className="px-3 py-2 font-semibold">{fmtPcs(line.dispatched_pcs)} pcs</td>
+                            </tr>
+                          ))}
+                        </Table>
+                      ) : <p className="text-sm text-slate-500">Loading PO items…</p>}
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             ))}
           </Table>
         ) : (
@@ -595,7 +675,9 @@ export default function ModernTradeGrnForm({
             </Table>
             {editPoInvalid && <p className="text-xs font-semibold text-red-600">Add at least one lot and keep dispatch quantities within stock.</p>}
             <div className="rounded border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-              Editing is available only while this PO is awaiting GRN reconciliation. The original dispatch is reversed and re-applied atomically.
+              {editingPo.status === 'RECEIVED'
+                ? 'Editing this reconciled PO reverses its GRN and dispatch safely; reconcile the PO again after saving.'
+                : 'The original dispatch is reversed and re-applied atomically.'}
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setEditingPo(null)}>Cancel</Button>
@@ -607,7 +689,7 @@ export default function ModernTradeGrnForm({
         )}
       </Modal>
 
-      <Modal open={!!grnPo} title={`GRN for ${grnPo?.po_number ?? ''}`} onClose={() => setGrnPo(null)} wide>
+      <Modal open={!!grnPo} title={`${editingGrn ? 'Correct GRN' : 'GRN for'} ${grnPo?.po_number ?? ''}`} onClose={() => setGrnPo(null)} wide>
         {grnPo && (
           <div className="space-y-4">
             <div className="rounded-lg bg-avocado-50 px-4 py-3 text-sm text-avocado-900">
@@ -669,7 +751,7 @@ export default function ModernTradeGrnForm({
             <div className="flex justify-end gap-2">
               <Button variant="secondary" onClick={() => setGrnPo(null)}>Cancel</Button>
               <Button onClick={saveGrn} disabled={!grnBalanced || busy}>
-                {busy ? 'Saving…' : 'Save GRN'}
+                {busy ? 'Saving…' : editingGrn ? 'Save GRN correction' : 'Save GRN'}
               </Button>
             </div>
           </div>
@@ -678,7 +760,7 @@ export default function ModernTradeGrnForm({
 
       {(pos ?? []).some((p) => p.status === 'RECEIVED') && (
         <Card title="Recently reconciled POs">
-          <Table headers={['PO #', 'Party', 'Container', 'Dispatched', 'Received', 'QC loss', 'Returned → MIX', 'Status']}>
+          <Table headers={['PO #', 'Party', 'Container', 'GRN date', 'Dispatched', 'Received', 'QC loss', 'Returned → MIX', 'Status', 'Actions']}>
             {(pos ?? [])
               .filter((p) => p.status === 'RECEIVED')
               .slice(0, 10)
@@ -687,11 +769,45 @@ export default function ModernTradeGrnForm({
                   <td className="px-3 py-2 font-mono text-xs">{po.po_number}</td>
                   <td className="px-3 py-2">{po.party_name}</td>
                   <td className="px-3 py-2 text-xs">{po.container_code}</td>
+                  <td className="px-3 py-2 text-xs">{po.grn_date ?? po.received_at?.slice(0, 10) ?? '—'}</td>
                   <td className="px-3 py-2">{fmtPcs(po.dispatched_pcs)}</td>
                   <td className="px-3 py-2">{fmtPcs(po.received_pcs)}</td>
                   <td className="px-3 py-2 text-red-700">{fmtPcs(po.qc_loss_pcs)}</td>
                   <td className="px-3 py-2 text-amber-700">{fmtPcs(po.returned_pcs)}</td>
                   <td className="px-3 py-2"><Badge tone="green">RECEIVED</Badge></td>
+                  <td className="px-3 py-2 text-right">
+                    <div className="flex justify-end gap-1">
+                      {isAdmin && (
+                        <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">
+                          Edit PO
+                        </Button>
+                      )}
+                      {canEditGrn(po) && (
+                        <Button variant="ghost" onClick={() => void openGrnEdit(po)} className="px-2 py-1 text-xs">Edit GRN</Button>
+                      )}
+                      {isAdmin && (
+                        <>
+                          <Button
+                            variant="danger"
+                            className="px-2 py-1 text-xs"
+                            onClick={async () => {
+                              if (!window.confirm(`Delete the GRN for PO ${po.po_number}? This reverses the receipt but leaves the PO awaiting reconciliation.`)) return
+                              try {
+                                await httpClient.po.deleteReceipt(po.id)
+                                toast('success', 'GRN deleted; the PO is awaiting reconciliation again.')
+                                refreshPos()
+                                refreshInv()
+                                onSaved()
+                              } catch (error) {
+                                toast('error', error instanceof Error ? error.message : 'Could not delete GRN.')
+                              }
+                            }}
+                          >Delete GRN</Button>
+                          <Button variant="danger" onClick={() => void deletePo(po.id)} className="px-2 py-1 text-xs">Delete PO</Button>
+                        </>
+                      )}
+                    </div>
+                  </td>
                 </tr>
               ))}
           </Table>

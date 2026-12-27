@@ -353,6 +353,7 @@ export interface TransferNote {
   completed_by_user_id: number | null
   received_by_name: string | null
   received_at: string | null
+  received_movement_date?: string | null
   received_notes: string | null
   all_ok: number
   hold_pcs: number

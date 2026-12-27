@@ -292,17 +292,21 @@ export async function transferRoutes(app: FastifyInstance) {
       params: { type: 'object', required: ['note_id'], properties: { note_id: { type: 'integer' } } },
       body: {
         type: 'object',
-        properties: { received_by_name: { type: ['string', 'null'] } },
+        properties: {
+          received_by_name: { type: ['string', 'null'] },
+          movement_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+        },
       },
     },
   }, async (req, reply) => {
     const authReq = req as any;
-    const body = (req.body ?? {}) as { received_by_name?: string | null };
+    const body = (req.body ?? {}) as { received_by_name?: string | null; movement_date?: string };
     const result = completeTransferNote(
       noteIdOf(req),
       authReq.user.id,
       authReq.user.role,
       body.received_by_name ?? undefined,
+      body.movement_date,
     );
     if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });

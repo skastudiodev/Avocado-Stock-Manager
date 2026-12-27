@@ -6,12 +6,14 @@
 import { useMemo, useState, useEffect } from 'react'
 import { httpClient } from '../services/httpClient'
 import {
-  Badge, Button, Card, EmptyState, Field, Input, Select, StatCard, Table, useReload, useToast,
+  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, StatCard, Table, useReload, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { MOVEMENT_LABELS, storageForBranch } from '../services/ledgerService'
 import { fmtDec, fmtPcs, piecesTo10kgCrates, piecesTo4kgBoxes } from '../services/conversions'
-import { exportWorkbook } from '../services/excelExport'
+import {
+  exportBrandCountWorkbook, exportPartyDateWorkbook, exportWorkbook,
+} from '../services/excelExport'
 import type {
   Brand, Channel, Container, DashboardData, InventoryRow, MtPurchaseOrder, StockFilters, StockMovement,
 } from '../types/api'
@@ -29,6 +31,13 @@ export default function DashboardSummary({
   const [filters, setFilters] = useState<StockFilters>({})
   const [view, setView] = useState<'stock' | 'movements' | 'pos'>('stock')
   const [filtersCollapsed, setFiltersCollapsed] = useState(true)
+  const [exportOpen, setExportOpen] = useState(false)
+  const [exportMode, setExportMode] = useState<'current' | 'brand' | 'party'>('current')
+  const [exportBrandId, setExportBrandId] = useState<number | ''>('')
+  const [exportPartyId, setExportPartyId] = useState<number | ''>('')
+  const [exportDateFrom, setExportDateFrom] = useState('')
+  const [exportDateTo, setExportDateTo] = useState('')
+  const [exportBusy, setExportBusy] = useState(false)
   const [todaySummary, setTodaySummary] = useState<{
     imports: number; sales: number; wastage: number; transfers: number
   } | null>(null)
@@ -78,9 +87,19 @@ export default function DashboardSummary({
 
   const brandRows: Array<Brand & { containers?: number }> = masters.brands
 
+  async function exportCurrentView() {
+    exportWorkbook({
+      title: view === 'movements' ? 'stock-movements' : view === 'pos' ? 'mt-pos' : 'stock-summary',
+      inventory: view === 'stock' ? stock ?? [] : undefined,
+      movements: view === 'movements' ? movements ?? [] : undefined,
+      pos: view === 'pos' ? pos ?? [] : undefined,
+    })
+    toast('success', 'Excel export written to your Downloads folder.')
+  }
+
   async function doExport() {
-    try {
-      if (filters.container_id) {
+    if (filters.container_id) {
+      try {
         const container = containers.find((item) => item.id === filters.container_id)
         if (!container) throw new Error('The selected container could not be found.')
         const [inventoryResponse, movementResponse] = await Promise.all([
@@ -99,18 +118,61 @@ export default function DashboardSummary({
           },
         })
         toast('success', `Full container report for "${container.container_code}" written to your Downloads folder.`)
+      } catch (err) {
+        toast('error', err instanceof Error ? err.message : String(err))
+      }
+      return
+    }
+    setExportOpen(true)
+  }
+
+  async function runExport() {
+    if (exportMode === 'brand' && !exportBrandId) {
+      toast('error', 'Select a brand for the count-wise report.')
+      return
+    }
+    if (exportMode === 'party' && !exportPartyId) {
+      toast('error', 'Select a party for the date-wise report.')
+      return
+    }
+    if (exportDateFrom && exportDateTo && exportDateFrom > exportDateTo) {
+      toast('error', 'The from date must be on or before the to date.')
+      return
+    }
+
+    setExportBusy(true)
+    try {
+      if (exportMode === 'current') {
+        await exportCurrentView()
+        setExportOpen(false)
         return
       }
-
-      exportWorkbook({
-        title: view === 'movements' ? 'stock-movements' : view === 'pos' ? 'mt-pos' : 'stock-summary',
-        inventory: view === 'stock' ? stock ?? [] : undefined,
-        movements: view === 'movements' ? movements ?? [] : undefined,
-        pos: view === 'pos' ? pos ?? [] : undefined,
-      })
-      toast('success', 'Excel export written to your Downloads folder.')
+      const dates = {
+        ...(exportDateFrom ? { date_from: exportDateFrom } : {}),
+        ...(exportDateTo ? { date_to: exportDateTo } : {}),
+        limit: -1,
+      }
+      if (exportMode === 'brand') {
+        const brand = masters.brands.find((item) => item.id === exportBrandId)
+        if (!brand) throw new Error('The selected brand could not be found.')
+        const [movementResponse, inventoryResponse] = await Promise.all([
+          httpClient.movements.list({ ...dates, brand_id: brand.id }),
+          httpClient.stock.inventory({ brand_id: brand.id, include_zero: true }),
+        ])
+        exportBrandCountWorkbook(`brand-report-${brand.name}`, brand, movementResponse.data, inventoryResponse.data)
+        toast('success', `Count-wise report for "${brand.name}" written to your Downloads folder.`)
+      } else {
+        const party = masters.parties.find((item) => item.id === exportPartyId)
+        if (!party) throw new Error('The selected party could not be found.')
+        const movementResponse = await httpClient.movements.list({ ...dates, party_id: party.id })
+        exportPartyDateWorkbook(`party-report-${party.name}`, party, movementResponse.data)
+        toast('success', `Date-wise report for "${party.name}" written to your Downloads folder.`)
+      }
+      setExportOpen(false)
     } catch (err) {
       toast('error', err instanceof Error ? err.message : String(err))
+    } finally {
+      setExportBusy(false)
     }
   }
 
@@ -241,6 +303,56 @@ export default function DashboardSummary({
           <Button variant="ghost" onClick={() => setFilters({})}>Clear filters</Button>
         </div>
       </Card>
+
+      <Modal open={exportOpen} title="Export Excel report" onClose={() => setExportOpen(false)}>
+        <div className="space-y-4">
+          <Field label="Report type">
+            <Select value={exportMode} onChange={(e) => setExportMode(e.target.value as typeof exportMode)}>
+              <option value="current">Current filtered dashboard view</option>
+              <option value="brand">Brand report — count-wise stock & movements</option>
+              <option value="party">Party report — date-wise boxes & crates</option>
+            </Select>
+          </Field>
+          {exportMode === 'brand' && (
+            <>
+              <Field label="Brand" required>
+                <Select value={exportBrandId} onChange={(e) => setExportBrandId(e.target.value ? Number(e.target.value) : '')}>
+                  <option value="">— select brand —</option>
+                  {masters.brands.map((brand) => <option key={brand.id} value={brand.id}>{brand.name}</option>)}
+                </Select>
+              </Field>
+              <p className="text-xs text-slate-500">Includes imports, count-wise movement totals, a dated movement ledger and current stock.</p>
+            </>
+          )}
+          {exportMode === 'party' && (
+            <>
+              <Field label="Party" required>
+                <Select value={exportPartyId} onChange={(e) => setExportPartyId(e.target.value ? Number(e.target.value) : '')}>
+                  <option value="">— select party —</option>
+                  {masters.parties.map((party) => <option key={party.id} value={party.id}>{party.name}</option>)}
+                </Select>
+              </Field>
+              <p className="text-xs text-slate-500">Summarizes outbound quantities by date in boxes, crates and pcs, with a transaction detail sheet.</p>
+            </>
+          )}
+          {exportMode !== 'current' && (
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+              <Field label="From date">
+                <Input type="date" value={exportDateFrom} onChange={(e) => setExportDateFrom(e.target.value)} />
+              </Field>
+              <Field label="To date">
+                <Input type="date" value={exportDateTo} onChange={(e) => setExportDateTo(e.target.value)} />
+              </Field>
+            </div>
+          )}
+          <div className="flex justify-end gap-2">
+            <Button variant="ghost" onClick={() => setExportOpen(false)} disabled={exportBusy}>Cancel</Button>
+            <Button onClick={() => void runExport()} disabled={exportBusy}>
+              {exportBusy ? 'Preparing…' : 'Export workbook'}
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       {/* Totals */}
       {t && (

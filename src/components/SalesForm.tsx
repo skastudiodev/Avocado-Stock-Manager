@@ -9,7 +9,7 @@
 //   • 3-day edit window indicator
 // ============================================================================
 
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { httpClient } from '../services/httpClient'
 import {
   Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table, TextArea,
@@ -17,7 +17,9 @@ import {
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
-import { fmtPcs, parseCount, toPieces, piecesTo4kgBoxes } from '../services/conversions'
+import {
+  fmtDec, fmtPcs, parseCount, toPieces,
+} from '../services/conversions'
 import type { InventoryRow, SaleLineInput } from '../types/inventory'
 
 type PackQtyInput = { boxes: string; crates: string; pcs: string }
@@ -64,6 +66,8 @@ export default function SalesForm({
   const [invoiceNumber, setInvoiceNumber] = useState('')
   const [notes, setNotes] = useState('')
   const [autoBranchNote, setAutoBranchNote] = useState('')
+  const [expandedSaleId, setExpandedSaleId] = useState<string | null>(null)
+  const [saleDetails, setSaleDetails] = useState<Record<string, SaleEditDetail>>({})
   const [editingSale, setEditingSale] = useState<SaleEditDetail | null>(null)
   const [editDate, setEditDate] = useState('')
   const [editPartyId, setEditPartyId] = useState<number | ''>('')
@@ -165,6 +169,22 @@ export default function SalesForm({
   const totalPcs = entries.reduce((s, e) => s + (e.pcs > 0 ? e.pcs : 0), 0)
   const anyInvalid = entries.some((e) => !e.valid)
   const canSubmit = partyId && branchId && entries.length > 0 && !anyInvalid && invoiceNumber.trim()
+
+  async function toggleSaleDetails(id: string) {
+    if (expandedSaleId === id) {
+      setExpandedSaleId(null)
+      return
+    }
+    setExpandedSaleId(id)
+    if (saleDetails[id]) return
+    try {
+      const detail = (await httpClient.sales.detail(id)).data as SaleEditDetail
+      setSaleDetails((current) => ({ ...current, [id]: detail }))
+    } catch (error) {
+      setExpandedSaleId(null)
+      toast('error', error instanceof Error ? error.message : 'Could not load sale details.')
+    }
+  }
 
   async function submit() {
     if (!canSubmit) {
@@ -353,7 +373,7 @@ export default function SalesForm({
                 Clear
               </Button>
             </div>
-            <Table headers={['', 'Brand', 'Container', 'Count', 'Storage', 'Available', 'Qty to Sell']}>
+            <Table headers={['', 'Brand', 'Container', 'Count', 'Storage', 'Available (base)', 'Available (pcs)', 'Qty to Sell']}>
               {lots.map((r) => {
                 const on = lotQtys.has(r.id)
                 const inputs = lotQtys.get(r.id) ?? { boxes: '', crates: '', pcs: '' }
@@ -372,6 +392,11 @@ export default function SalesForm({
                     <td className="px-3 py-2 font-mono text-xs">{r.container_code}</td>
                     <td className="px-3 py-2">{r.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : r.count_code}</td>
                     <td className="px-3 py-2 text-xs">{r.storage_name}</td>
+                    <td className="px-3 py-2 text-xs text-slate-600">
+                      {!unit.boxes && !unit.crates
+                        ? `${fmtPcs(r.qty_pcs)} pcs`
+                        : `${fmtDec(r.qty_pcs / unit.per, 2)} ${unit.boxes ? '4kg boxes' : '10kg crates'}`}
+                    </td>
                     <td className="px-3 py-2 text-xs text-slate-600">{fmtPcs(r.qty_pcs)} pcs</td>
                     <td className="px-3 py-2">
                       <div className="flex flex-wrap gap-1.5">
@@ -461,35 +486,62 @@ export default function SalesForm({
         {salesData?.length ? (
           <Table headers={['Date', 'Invoice', 'Party', 'Channel', 'Total pcs', 'Lines', 'Status', '']}>
             {salesData.map((s: any) => (
-              <tr key={s.id} className="hover:bg-slate-50">
-                <td className="px-3 py-2 text-xs">{s.movement_date}</td>
-                <td className="px-3 py-2 font-mono text-xs">{s.invoice_number ?? '—'}</td>
-                <td className="px-3 py-2">{s.party_name ?? '—'}</td>
-                <td className="px-3 py-2"><Badge tone={s.party_channel === 'GT' ? 'blue' : 'amber'}>{s.party_channel}</Badge></td>
-                <td className="px-3 py-2 font-semibold">{fmtPcs(s.total_pcs)}</td>
-                <td className="px-3 py-2">{s.line_count}</td>
-                <td className="px-3 py-2">
-                  {s.status === 'VOIDED' ? (
-                    <Badge tone="slate">Voided</Badge>
-                  ) : s.within_edit_window ? (
-                    <Badge tone={s.editable ? 'green' : 'amber'}>
-                      {s.editable ? 'Editable' : 'Owner only'}
-                    </Badge>
-                  ) : (
-                    <Badge tone={s.editable ? 'blue' : 'slate'}>
-                      {s.editable ? 'Admin only' : 'Locked'}
-                    </Badge>
-                  )}
-                </td>
-                <td className="px-3 py-2 text-right">
-                  {s.editable && s.status !== 'VOIDED' && (
-                    <div className="flex justify-end gap-2">
-                      <Button variant="secondary" size="sm" onClick={() => void openSaleEdit(s.id)}>Edit</Button>
-                      <Button variant="danger" size="sm" onClick={() => void deleteSale(s.id)}>Delete</Button>
-                    </div>
-                  )}
-                </td>
-              </tr>
+              <Fragment key={s.id}>
+                <tr className="hover:bg-slate-50">
+                  <td className="px-3 py-2 text-xs">{s.movement_date}</td>
+                  <td className="px-3 py-2 font-mono text-xs">
+                    {s.invoice_number ? (
+                      <button type="button" className="text-avocado-700 underline hover:text-avocado-900" onClick={() => void toggleSaleDetails(s.id)}>
+                        {s.invoice_number}
+                      </button>
+                    ) : '—'}
+                  </td>
+                  <td className="px-3 py-2">{s.party_name ?? '—'}</td>
+                  <td className="px-3 py-2"><Badge tone={s.party_channel === 'GT' ? 'blue' : 'amber'}>{s.party_channel}</Badge></td>
+                  <td className="px-3 py-2 font-semibold">{fmtPcs(s.total_pcs)}</td>
+                  <td className="px-3 py-2">{s.line_count}</td>
+                  <td className="px-3 py-2">
+                    {s.status === 'VOIDED' ? (
+                      <Badge tone="slate">Voided</Badge>
+                    ) : s.within_edit_window ? (
+                      <Badge tone={s.editable ? 'green' : 'amber'}>
+                        {s.editable ? 'Editable' : 'Owner only'}
+                      </Badge>
+                    ) : (
+                      <Badge tone={s.editable ? 'blue' : 'slate'}>
+                        {s.editable ? 'Admin only' : 'Locked'}
+                      </Badge>
+                    )}
+                  </td>
+                  <td className="px-3 py-2 text-right">
+                    {s.editable && s.status !== 'VOIDED' && (
+                      <div className="flex justify-end gap-2">
+                        <Button variant="secondary" size="sm" onClick={() => void openSaleEdit(s.id)}>Edit</Button>
+                        <Button variant="danger" size="sm" onClick={() => void deleteSale(s.id)}>Delete</Button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+                {expandedSaleId === s.id && (
+                  <tr>
+                    <td colSpan={8} className="bg-slate-50 px-4 py-3">
+                      {saleDetails[s.id] ? (
+                        <Table headers={['Brand', 'Container', 'Count', 'Pack', 'Quantity (pcs)']}>
+                          {saleDetails[s.id].lines.map((line) => (
+                            <tr key={line.id}>
+                              <td className="px-3 py-2">{line.brand_name}</td>
+                              <td className="px-3 py-2 font-mono text-xs">{line.container_code}</td>
+                              <td className="px-3 py-2">{line.count_code}</td>
+                              <td className="px-3 py-2 text-xs">{line.pack_type}</td>
+                              <td className="px-3 py-2 font-semibold">{fmtPcs(line.transaction_qty_pcs)}</td>
+                            </tr>
+                          ))}
+                        </Table>
+                      ) : <p className="text-sm text-slate-500">Loading invoice lines…</p>}
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             ))}
           </Table>
         ) : (

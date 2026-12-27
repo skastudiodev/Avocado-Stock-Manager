@@ -8,7 +8,7 @@
 //   • 3-day edit window indicator
 // ============================================================================
 
-import { useEffect, useMemo, useState } from 'react'
+import { Fragment, useEffect, useMemo, useState } from 'react'
 import { httpClient } from '../services/httpClient'
 import {
   Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table, TextArea,
@@ -16,7 +16,7 @@ import {
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
-import { fmtPcs } from '../services/conversions'
+import { baseUnitLabel, fmtDec, fmtPcs, parseCount, piecesToBaseUnit } from '../services/conversions'
 import type { InventoryRow, WastageLineInput, WastageReason } from '../types/inventory'
 
 const REASON_LABELS: Record<WastageReason, string> = {
@@ -68,6 +68,8 @@ export default function WastageForm({
   const [invoiceNumber, setInvoiceNumber] = useState('')
   const [notes, setNotes] = useState('')
   const [reason, setReason] = useState<WastageReason>('RIPENING')
+  const [expandedWastageId, setExpandedWastageId] = useState<string | null>(null)
+  const [wastageDetails, setWastageDetails] = useState<Record<string, WastageEditDetail>>({})
   const [editingWastage, setEditingWastage] = useState<WastageEditDetail | null>(null)
   const [editDate, setEditDate] = useState('')
   const [editInvoiceNumber, setEditInvoiceNumber] = useState('')
@@ -118,6 +120,22 @@ export default function WastageForm({
   const totalPcs = entries.reduce((s, e) => s + (e.pcs > 0 ? e.pcs : 0), 0)
   const anyInvalid = entries.some((e) => !e.valid)
   const canSubmit = branchId && entries.length > 0 && !anyInvalid
+
+  async function toggleWastageDetails(id: string) {
+    if (expandedWastageId === id) {
+      setExpandedWastageId(null)
+      return
+    }
+    setExpandedWastageId(id)
+    if (wastageDetails[id]) return
+    try {
+      const detail = (await httpClient.wastage.detail(id)).data as WastageEditDetail
+      setWastageDetails((current) => ({ ...current, [id]: detail }))
+    } catch (error) {
+      setExpandedWastageId(null)
+      toast('error', error instanceof Error ? error.message : 'Could not load wastage details.')
+    }
+  }
 
   async function submit() {
     if (!canSubmit) {
@@ -302,10 +320,11 @@ export default function WastageForm({
                 Clear
               </Button>
             </div>
-            <Table headers={['', 'Brand', 'Container', 'Count', 'Storage', 'Available', 'Qty (pcs)']}>
+            <Table headers={['', 'Brand', 'Container', 'Count', 'Storage', 'Available (base)', 'Available (pcs)', 'Qty (pcs)']}>
               {lots.map((r) => {
                 const on = lotQtys.has(r.id)
                 const qtyVal = lotQtys.get(r.id) ?? ''
+                const hasNumericCount = parseCount(r.count_code) !== null
                 return (
                   <tr key={r.id} className={on ? 'bg-avocado-50' : 'hover:bg-slate-50'}>
                     <td className="px-3 py-2">
@@ -320,6 +339,11 @@ export default function WastageForm({
                     <td className="px-3 py-2 font-mono text-xs">{r.container_code}</td>
                     <td className="px-3 py-2">{r.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : r.count_code}</td>
                     <td className="px-3 py-2 text-xs">{r.storage_name}</td>
+                    <td className="px-3 py-2 text-xs text-slate-600">
+                      {hasNumericCount
+                        ? `${fmtDec(piecesToBaseUnit(r.qty_pcs, r.count_code, r.pack_type), 2)} ${baseUnitLabel(r.pack_type)}`
+                        : `${fmtPcs(r.qty_pcs)} pcs`}
+                    </td>
                     <td className="px-3 py-2 text-xs text-slate-600">{fmtPcs(r.qty_pcs)} pcs</td>
                     <td className="px-3 py-2">
                       <Input
@@ -370,34 +394,61 @@ export default function WastageForm({
         {wastageData?.length ? (
           <Table headers={['Date', 'Reason', 'Invoice', 'Total pcs', 'Lines', 'Status', '']}>
             {wastageData.map((w: any) => (
-              <tr key={w.id} className="hover:bg-slate-50">
-                <td className="px-3 py-2 text-xs">{w.movement_date}</td>
-                <td className="px-3 py-2">{REASON_LABELS[w.reason as WastageReason] ?? w.reason}</td>
-                <td className="px-3 py-2 font-mono text-xs">{w.invoice_number ?? '—'}</td>
-                <td className="px-3 py-2 font-semibold">{fmtPcs(w.total_pcs)}</td>
-                <td className="px-3 py-2">{w.line_count}</td>
-                <td className="px-3 py-2">
-                  {w.status === 'VOIDED' ? (
-                    <Badge tone="slate">Voided</Badge>
-                  ) : w.within_edit_window ? (
-                    <Badge tone={w.editable ? 'green' : 'amber'}>
-                      {w.editable ? 'Editable' : 'Owner only'}
-                    </Badge>
-                  ) : (
-                    <Badge tone={w.editable ? 'blue' : 'slate'}>
-                      {w.editable ? 'Admin only' : 'Locked'}
-                    </Badge>
-                  )}
-                </td>
-                <td className="px-3 py-2 text-right">
-                  {w.editable && w.status !== 'VOIDED' && (
-                    <div className="flex justify-end gap-2">
-                      <Button variant="secondary" size="sm" onClick={() => void openWastageEdit(w.id)}>Edit</Button>
-                      <Button variant="danger" size="sm" onClick={() => void deleteWastage(w.id)}>Delete</Button>
-                    </div>
-                  )}
-                </td>
-              </tr>
+              <Fragment key={w.id}>
+                <tr className="hover:bg-slate-50">
+                  <td className="px-3 py-2 text-xs">{w.movement_date}</td>
+                  <td className="px-3 py-2">{REASON_LABELS[w.reason as WastageReason] ?? w.reason}</td>
+                  <td className="px-3 py-2 font-mono text-xs">
+                    {w.invoice_number ? (
+                      <button type="button" className="text-avocado-700 underline hover:text-avocado-900" onClick={() => void toggleWastageDetails(w.id)}>
+                        {w.invoice_number}
+                      </button>
+                    ) : '—'}
+                  </td>
+                  <td className="px-3 py-2 font-semibold">{fmtPcs(w.total_pcs)}</td>
+                  <td className="px-3 py-2">{w.line_count}</td>
+                  <td className="px-3 py-2">
+                    {w.status === 'VOIDED' ? (
+                      <Badge tone="slate">Voided</Badge>
+                    ) : w.within_edit_window ? (
+                      <Badge tone={w.editable ? 'green' : 'amber'}>
+                        {w.editable ? 'Editable' : 'Owner only'}
+                      </Badge>
+                    ) : (
+                      <Badge tone={w.editable ? 'blue' : 'slate'}>
+                        {w.editable ? 'Admin only' : 'Locked'}
+                      </Badge>
+                    )}
+                  </td>
+                  <td className="px-3 py-2 text-right">
+                    {w.editable && w.status !== 'VOIDED' && (
+                      <div className="flex justify-end gap-2">
+                        <Button variant="secondary" size="sm" onClick={() => void openWastageEdit(w.id)}>Edit</Button>
+                        <Button variant="danger" size="sm" onClick={() => void deleteWastage(w.id)}>Delete</Button>
+                      </div>
+                    )}
+                  </td>
+                </tr>
+                {expandedWastageId === w.id && (
+                  <tr>
+                    <td colSpan={7} className="bg-slate-50 px-4 py-3">
+                      {wastageDetails[w.id] ? (
+                        <Table headers={['Brand', 'Container', 'Count', 'Pack', 'Quantity (pcs)']}>
+                          {wastageDetails[w.id].lines.map((line) => (
+                            <tr key={line.id}>
+                              <td className="px-3 py-2">{line.brand_name}</td>
+                              <td className="px-3 py-2 font-mono text-xs">{line.container_code}</td>
+                              <td className="px-3 py-2">{line.count_code}</td>
+                              <td className="px-3 py-2 text-xs">{line.pack_type}</td>
+                              <td className="px-3 py-2 font-semibold">{fmtPcs(line.transaction_qty_pcs)}</td>
+                            </tr>
+                          ))}
+                        </Table>
+                      ) : <p className="text-sm text-slate-500">Loading wastage lines…</p>}
+                    </td>
+                  </tr>
+                )}
+              </Fragment>
             ))}
           </Table>
         ) : (

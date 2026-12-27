@@ -8,6 +8,7 @@ import type { InventoryRow, MtPurchaseOrder, StockMovement } from '../types/inve
 import { baseUnitLabel, parseCount, piecesTo4kgBoxes, piecesTo10kgCrates, piecesToBaseUnit } from './conversions'
 import type { BranchStockGroup } from './branchStock'
 import { MOVEMENT_LABELS } from './ledgerService'
+import type { Brand, Party } from '../types/inventory'
 
 export interface ExportPayload {
   title: string
@@ -225,6 +226,217 @@ export function exportBranchStockWorkbook(title: string, branches: BranchStockGr
   detailSheet['!cols'] = autoWidth(detailRows)
   XLSX.utils.book_append_sheet(wb, detailSheet, 'Stock Detail')
 
+  const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')
+  XLSX.writeFile(wb, `${title.replace(/[^a-z0-9]+/gi, '-')}-${stamp}.xlsx`)
+}
+
+export function exportBrandCountWorkbook(
+  title: string,
+  brand: Brand,
+  movements: StockMovement[],
+  inventory: InventoryRow[],
+): void {
+  const activeMovements = movements.filter((movement) => !movement.voided_at)
+  const counts = [...new Set([
+    ...activeMovements.map((movement) => movement.count_code),
+    ...inventory.map((row) => row.count_code),
+  ])].sort((a, b) => {
+    const aNumber = Number(a)
+    const bNumber = Number(b)
+    return Number.isFinite(aNumber) && Number.isFinite(bNumber)
+      ? aNumber - bNumber
+      : a.localeCompare(b)
+  })
+  if (!counts.length) throw new Error(`No stock or movements found for brand "${brand.name}".`)
+
+  const summaries = new Map(counts.map((count) => [count, {
+    Count: count,
+    'Imported (pcs)': 0,
+    'Transfer In (pcs)': 0,
+    'Transfer Out (pcs)': 0,
+    'MT Dispatched (pcs)': 0,
+    'MT Received (pcs)': 0,
+    'MT QC Loss (pcs)': 0,
+    'MT Returned (pcs)': 0,
+    'GT Sales (pcs)': 0,
+    '2 No Sales (pcs)': 0,
+    'Wastage (pcs)': 0,
+    'Current Stock (pcs)': 0,
+  }]))
+
+  for (const movement of activeMovements) {
+    const summary = summaries.get(movement.count_code)
+    if (!summary) continue
+    const pcs = Math.abs(movement.delta_pcs)
+    switch (movement.movement_type) {
+      case 'IMPORT':
+        summary['Imported (pcs)'] += movement.delta_pcs
+        break
+      case 'TRANSFER_IN':
+        summary['Transfer In (pcs)'] += pcs
+        break
+      case 'TRANSFER_OUT':
+        summary['Transfer Out (pcs)'] += pcs
+        break
+      case 'MT_DISPATCH':
+        summary['MT Dispatched (pcs)'] += pcs
+        break
+      case 'MT_RECEIVED':
+        summary['MT Received (pcs)'] += movement.pack_qty ?? pcs
+        break
+      case 'MT_QC_LOSS':
+        summary['MT QC Loss (pcs)'] += movement.pack_qty ?? pcs
+        break
+      case 'MT_RETURN_MIX':
+        summary['MT Returned (pcs)'] += pcs
+        break
+      case 'SALE_GT':
+        summary['GT Sales (pcs)'] += pcs
+        break
+      case 'SALE_TWO_NO':
+        summary['2 No Sales (pcs)'] += pcs
+        break
+      case 'SALE_MT':
+        summary['MT Dispatched (pcs)'] += pcs
+        break
+      case 'WASTAGE':
+        summary['Wastage (pcs)'] += pcs
+        break
+    }
+  }
+  for (const row of inventory) {
+    const summary = summaries.get(row.count_code)
+    if (summary) summary['Current Stock (pcs)'] += row.qty_pcs
+  }
+
+  const detailRows = [...movements]
+    .sort((a, b) => a.movement_date.localeCompare(b.movement_date) || a.id - b.id)
+    .map((movement) => {
+      const voided = Boolean(movement.voided_at)
+      const quantityPcs = movement.delta_pcs || movement.pack_qty || 0
+      const baseQuantity = piecesToBaseUnit(quantityPcs, movement.count_code, movement.pack_type)
+      return {
+        Date: movement.movement_date,
+        Movement: MOVEMENT_LABELS[movement.movement_type] ?? movement.movement_type,
+        Count: movement.count_code,
+        'Pack Type': movement.pack_type,
+        'Base Unit': baseUnitLabel(movement.pack_type),
+        'Base Unit Qty': Math.round(baseQuantity * 100) / 100,
+        'Quantity (pcs)': movement.delta_pcs,
+        Container: movement.container_code ?? '',
+        Party: movement.party_name ?? '',
+        Invoice: movement.invoice_number ?? '',
+        'PO Number': movement.po_number ?? '',
+        Reference: movement.txn_group ?? '',
+        Branch: movement.from_branch_name ?? movement.to_branch_name ?? '',
+        Reason: movement.reason ?? '',
+        Status: voided ? `Voided (${movement.voided_at})` : 'Active',
+      }
+    })
+
+  const matrixRows = movements.map((movement) => {
+    const voided = Boolean(movement.voided_at)
+    return {
+      Date: movement.movement_date,
+      Movement: MOVEMENT_LABELS[movement.movement_type] ?? movement.movement_type,
+      Container: movement.container_code ?? '',
+      Party: movement.party_name ?? '',
+      Reference: movement.txn_group ?? movement.po_number ?? '',
+      ...Object.fromEntries(counts.map((count) => [
+        `Count ${count} (pcs)`,
+        !voided && movement.count_code === count ? movement.delta_pcs : '',
+      ])),
+      Status: voided ? 'Voided' : 'Active',
+    }
+  })
+
+  const wb = XLSX.utils.book_new()
+  const summaryRows = [...summaries.values()]
+  const summarySheet = XLSX.utils.json_to_sheet(summaryRows)
+  summarySheet['!cols'] = autoWidth(summaryRows)
+  XLSX.utils.book_append_sheet(wb, summarySheet, 'Count Summary')
+  const detailSheet = XLSX.utils.json_to_sheet(detailRows)
+  detailSheet['!cols'] = autoWidth(detailRows)
+  XLSX.utils.book_append_sheet(wb, detailSheet, 'Movement Details')
+  const matrixSheet = XLSX.utils.json_to_sheet(matrixRows)
+  matrixSheet['!cols'] = autoWidth(matrixRows)
+  XLSX.utils.book_append_sheet(wb, matrixSheet, 'Count-wise Movements')
+  writeWorkbook(wb, title)
+}
+
+export function exportPartyDateWorkbook(
+  title: string,
+  party: Party,
+  movements: StockMovement[],
+): void {
+  const outbound = movements.filter((movement) => !movement.voided_at && movement.delta_pcs < 0)
+  if (!outbound.length) throw new Error(`No outbound movements found for party "${party.name}" in this date range.`)
+
+  const summary = new Map<string, {
+    Date: string
+    Party: string
+    Movement: string
+    '4kg Boxes': number
+    '10kg Crates': number
+    Pcs: number
+  }>()
+  for (const movement of outbound) {
+    const label = MOVEMENT_LABELS[movement.movement_type] ?? movement.movement_type
+    const key = [movement.movement_date, label].join('|')
+    const row = summary.get(key) ?? {
+      Date: movement.movement_date,
+      Party: party.name,
+      Movement: label,
+      '4kg Boxes': 0,
+      '10kg Crates': 0,
+      Pcs: 0,
+    }
+    const pcs = Math.abs(movement.delta_pcs)
+    const baseQty = piecesToBaseUnit(pcs, movement.count_code, movement.pack_type)
+    if (movement.pack_type === 'BOX_4KG') row['4kg Boxes'] += baseQty
+    else if (movement.pack_type === 'CRATE_10KG') row['10kg Crates'] += baseQty
+    row.Pcs += pcs
+    summary.set(key, row)
+  }
+
+  const detailRows = outbound
+    .sort((a, b) => a.movement_date.localeCompare(b.movement_date) || a.id - b.id)
+    .map((movement) => ({
+      Date: movement.movement_date,
+      Movement: MOVEMENT_LABELS[movement.movement_type] ?? movement.movement_type,
+      Brand: movement.brand_name ?? '',
+      Container: movement.container_code ?? '',
+      Count: movement.count_code,
+      'Pack Type': movement.pack_type,
+      'Base Unit': baseUnitLabel(movement.pack_type),
+      'Base Unit Qty': Math.round(piecesToBaseUnit(Math.abs(movement.delta_pcs), movement.count_code, movement.pack_type) * 100) / 100,
+      'Quantity (pcs)': Math.abs(movement.delta_pcs),
+      Invoice: movement.invoice_number ?? '',
+      'PO Number': movement.po_number ?? '',
+      Reference: movement.txn_group ?? '',
+      From: movement.from_branch_name ?? '',
+      'Recorded At': movement.created_at ?? '',
+    }))
+
+  const summaryRows = [...summary.values()].sort((a, b) =>
+    a.Date.localeCompare(b.Date) || a.Movement.localeCompare(b.Movement),
+  ).map((row) => ({
+    ...row,
+    '4kg Boxes': Math.round(row['4kg Boxes'] * 100) / 100,
+    '10kg Crates': Math.round(row['10kg Crates'] * 100) / 100,
+  }))
+
+  const wb = XLSX.utils.book_new()
+  const summarySheet = XLSX.utils.json_to_sheet(summaryRows)
+  summarySheet['!cols'] = autoWidth(summaryRows)
+  XLSX.utils.book_append_sheet(wb, summarySheet, 'Party Date Summary')
+  const detailSheet = XLSX.utils.json_to_sheet(detailRows)
+  detailSheet['!cols'] = autoWidth(detailRows)
+  XLSX.utils.book_append_sheet(wb, detailSheet, 'Outbound Details')
+  writeWorkbook(wb, title)
+}
+
+function writeWorkbook(wb: XLSX.WorkBook, title: string): void {
   const stamp = new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-')
   XLSX.writeFile(wb, `${title.replace(/[^a-z0-9]+/gi, '-')}-${stamp}.xlsx`)
 }

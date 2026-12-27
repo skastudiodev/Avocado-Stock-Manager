@@ -102,6 +102,7 @@ function migrateTransferNotesV2(db: Db): void {
           completed_by_user_id  INTEGER REFERENCES users(id),
           received_by_name      TEXT,
           received_at           TEXT,
+          received_movement_date TEXT,
           received_notes        TEXT,
           all_ok                INTEGER NOT NULL DEFAULT 0 CHECK (all_ok IN (0,1)),
           hold_pcs              INTEGER NOT NULL DEFAULT 0,
@@ -118,7 +119,7 @@ function migrateTransferNotesV2(db: Db): void {
           (id, note_no, from_branch_id, from_storage_id, to_branch_id, to_storage_id,
            movement_date, notes, vehicle_no, driver_name, receiver_name, status,
            created_at, created_by_user_id, completed_at, completed_by_user_id,
-           received_by_name, received_at)
+           received_by_name, received_at, received_movement_date)
         SELECT
           id, note_no, from_branch_id, from_storage_id, to_branch_id, to_storage_id,
           movement_date, notes, vehicle_no, driver_name, receiver_name,
@@ -133,7 +134,7 @@ function migrateTransferNotesV2(db: Db): void {
             ELSE 'IN_TRANSIT'
           END,
           created_at, created_by_user_id, completed_at, completed_by_user_id,
-          received_by_name, received_at
+          received_by_name, received_at, substr(received_at, 1, 10)
         FROM transfer_notes
       `);
 
@@ -251,6 +252,27 @@ export function openDatabase(dbPath: string): Db {
   if (!poCols.has('invoice_number')) {
     db.exec(`ALTER TABLE mt_purchase_orders ADD COLUMN invoice_number TEXT`);
   }
+  const poAuditColumns: Array<[string, string]> = [
+    ['created_by_user_id', 'INTEGER REFERENCES users(id)'],
+    ['last_modified_at', 'TEXT'],
+    ['last_modified_by', 'INTEGER REFERENCES users(id)'],
+    ['received_by_user_id', 'INTEGER REFERENCES users(id)'],
+    ['received_modified_at', 'TEXT'],
+    ['received_modified_by', 'INTEGER REFERENCES users(id)'],
+    ['voided_at', 'TEXT'],
+  ];
+  for (const [name, definition] of poAuditColumns) {
+    if (!poCols.has(name)) {
+      db.exec(`ALTER TABLE mt_purchase_orders ADD COLUMN ${name} ${definition}`);
+    }
+  }
+
+  const poLineCols = new Set(
+    db.prepare(`PRAGMA table_info(mt_po_lines)`).all().map((c: any) => c.name),
+  );
+  if (!poLineCols.has('superseded_at')) {
+    db.exec(`ALTER TABLE mt_po_lines ADD COLUMN superseded_at TEXT`);
+  }
 
   const tnCols = new Set(
     db.prepare(`PRAGMA table_info(transfer_notes)`).all().map((c: any) => c.name),
@@ -266,6 +288,12 @@ export function openDatabase(dbPath: string): Db {
   }
   // Transfer-note workflow v2: in-transit / on-hold lifecycle.
   migrateTransferNotesV2(db);
+  const migratedTnCols = new Set(
+    db.prepare(`PRAGMA table_info(transfer_notes)`).all().map((c: any) => c.name),
+  );
+  if (!migratedTnCols.has('received_movement_date')) {
+    db.exec(`ALTER TABLE transfer_notes ADD COLUMN received_movement_date TEXT`);
+  }
 
   const movCols = new Set(
     db.prepare(`PRAGMA table_info(stock_movements)`).all().map((c: any) => c.name),
@@ -282,6 +310,30 @@ export function openDatabase(dbPath: string): Db {
   if (!movCols.has('voided_at')) {
     db.exec(`ALTER TABLE stock_movements ADD COLUMN voided_at TEXT`);
   }
+
+  // Older import movements were not grouped. Treat each legacy row as a
+  // correction-safe receipt so future edits never sweep in sibling receipts.
+  db.exec(`
+    INSERT OR IGNORE INTO import_receipts
+      (id, container_id, branch_id, storage_location_id, movement_date,
+       status, created_at, created_by_user_id)
+    SELECT 'I-LEGACY-' || m.id, m.container_id, m.to_branch_id, m.to_storage_id,
+           m.movement_date, 'ACTIVE', m.created_at, m.created_by_user_id
+      FROM stock_movements m
+     WHERE m.movement_type = 'IMPORT'
+       AND m.txn_group IS NULL
+       AND m.to_branch_id IS NOT NULL
+       AND m.to_storage_id IS NOT NULL
+  `);
+  db.exec(`
+    UPDATE stock_movements
+       SET txn_group = 'I-LEGACY-' || id
+     WHERE movement_type = 'IMPORT'
+       AND txn_group IS NULL
+       AND EXISTS (
+         SELECT 1 FROM import_receipts r WHERE r.id = 'I-LEGACY-' || stock_movements.id
+       )
+  `);
 
   // One-time cleanup: 'Macadore' was wrongly seeded as an example brand in
   // earlier builds. Remove it from existing databases if unused.

@@ -33,7 +33,17 @@ import type {
 type NoteDetail = TransferNote & { lines: TransferNoteLine[]; photos: TransferNotePhoto[] }
 
 /** Loads and renders a stored transfer-note photo (async URL). */
-function NotePhoto({ noteId, filename, onRemove }: { noteId: number; filename: string; onRemove?: () => void }) {
+function NotePhoto({
+  noteId,
+  filename,
+  onRemove,
+  onOpen,
+}: {
+  noteId: number
+  filename: string
+  onRemove?: () => void
+  onOpen?: (url: string) => void
+}) {
   const [url, setUrl] = useState<string | null>(null)
   const [loadError, setLoadError] = useState(false)
   useEffect(() => {
@@ -58,7 +68,9 @@ function NotePhoto({ noteId, filename, onRemove }: { noteId: number; filename: s
   if (!url) return <div className="h-32 w-full animate-pulse rounded-lg bg-slate-100" />
   return (
     <div className="overflow-hidden rounded-lg border border-slate-200">
-      <img src={url} alt="transfer note" onError={() => setLoadError(true)} className="max-h-52 w-full object-contain bg-slate-100" />
+      <button type="button" className="block w-full cursor-zoom-in bg-slate-100" onClick={() => onOpen?.(url)} aria-label={`View ${filename} full size`}>
+        <img src={url} alt="transfer note" onError={() => setLoadError(true)} className="max-h-52 w-full object-contain" />
+      </button>
       {onRemove && (
         <div className="flex items-center justify-between gap-2 border-t border-slate-200 px-2 py-1.5 text-[11px] text-slate-500">
           <span className="truncate">{filename}</span>
@@ -124,9 +136,11 @@ export default function TransferForm({
   // ---- receive form
   const [allOk, setAllOk] = useState(true)
   const [receivedBy, setReceivedBy] = useState('')
+  const [receivedDate, setReceivedDate] = useState(today())
   const [receivedNotes, setReceivedNotes] = useState('')
   const [receivedQtys, setReceivedQtys] = useState<Map<number, string>>(new Map())
   const [photoData, setPhotoData] = useState<{ base64: string; name: string; type: string } | null>(null)
+  const [photoPreview, setPhotoPreview] = useState<{ url: string; filename: string } | null>(null)
 
   // ---- resolve-hold form: line_id -> { returned, damaged, notes }
   const [holdEntries, setHoldEntries] = useState<Map<number, { returned: string; damaged: string; notes: string }>>(new Map())
@@ -194,8 +208,16 @@ export default function TransferForm({
   /** Quantity expressed in the lot's pack unit. */
   const inUnits = (pcs: number, line: { pack_type: string; count_code: string }) => {
     const u = lotUnit(line)
-    return u.per === 1 ? `${fmtPcs(pcs)} pcs` : `${fmtDec(Math.round(pcs / u.per))} ${u.label}`
+    return u.per === 1 ? `${fmtPcs(pcs)} pcs` : `${fmtDec(pcs / u.per, 2)} ${u.label}`
   }
+  const settlementOverLimit = resolvingNote?.lines.some((line) => {
+    const entry = holdEntries.get(line.id)
+    if (!entry) return false
+    const per = lotUnit(line).per
+    const entered = Math.round((parseFloat(entry.returned) || 0) * per)
+      + Math.round((parseFloat(entry.damaged) || 0) * per)
+    return entered > (line.hold_pcs ?? 0)
+  }) ?? false
 
   // Resolve effective pcs per selection ('' → full balance, capped)
   const entries = useMemo(() => {
@@ -312,6 +334,7 @@ export default function TransferForm({
       setConfirmingNote(full)
       setAllOk(true)
       setReceivedBy('')
+      setReceivedDate(today())
       setReceivedNotes('')
       setPhotoData(null)
       // Pre-fill received qty = sent qty
@@ -345,6 +368,10 @@ export default function TransferForm({
       toast('error', 'Enter the name of the person who received the goods.')
       return
     }
+    if (!receivedDate) {
+      toast('error', 'Select the date the goods were received.')
+      return
+    }
     if (!allOk && !photoData) {
       toast('error', 'For a difference, attach the photo/scan of the signed transfer copy.')
       return
@@ -362,7 +389,7 @@ export default function TransferForm({
         window.api.stock.confirmTransferNote({
           note_id: confirmingNote.id,
           received_by_name: receivedBy.trim(),
-          movement_date: today(),
+          movement_date: receivedDate,
           all_ok: allOk,
           received_notes: receivedNotes.trim() || null,
           lines,
@@ -388,15 +415,6 @@ export default function TransferForm({
     }, `Receipt recorded for ${confirmingNote.note_no}.`)
   }
 
-  // ---- "Received correctly" tick on a note still in transit --------------
-  async function completeNote(note_id: number) {
-    await run(async () => {
-      await call(window.api.stock.completeTransferNote(note_id))
-      setActiveNote(null)
-      reloadAll()
-    }, `Transfer completed — stock posted at the destination.`)
-  }
-
   // ---- Resolve the on-hold difference ------------------------------------
   async function openResolve(note: TransferNote) {
     try {
@@ -414,12 +432,17 @@ export default function TransferForm({
 
   async function submitResolve() {
     if (!resolvingNote) return
-    const lines = [...holdEntries.entries()].map(([line_id, v]) => ({
-      line_id,
-      returned_pcs: parseInt(v.returned, 10) || 0,
-      damaged_pcs: parseInt(v.damaged, 10) || 0,
-      notes: v.notes.trim() || null,
-    })).filter((l) => (l.returned_pcs || l.damaged_pcs) > 0)
+    const lines = [...holdEntries.entries()].map(([line_id, v]) => {
+      const line = resolvingNote.lines.find((candidate) => candidate.id === line_id)
+      if (!line) return null
+      const per = lotUnit(line).per
+      return {
+        line_id,
+        returned_pcs: Math.round((parseFloat(v.returned) || 0) * per),
+        damaged_pcs: Math.round((parseFloat(v.damaged) || 0) * per),
+        notes: v.notes.trim() || null,
+      }
+    }).filter((line): line is NonNullable<typeof line> => Boolean(line && (line.returned_pcs || line.damaged_pcs)))
 
     if (!lines.length) {
       toast('error', 'Enter the quantity that came back or was damaged.')
@@ -432,12 +455,16 @@ export default function TransferForm({
         movement_date: today(),
       }))
       const full = await call(window.api.stock.getTransferNote(resolvingNote.id))
-      setResolvingNote(full)
       reloadAll()
       if (res?.status === 'CLOSED') {
-        setActiveNote(full)
+        setResolvingNote(null)
+        setHoldEntries(new Map())
         toast('success', `${resolvingNote.note_no} closed — difference fully settled.`)
       } else {
+        setResolvingNote(full)
+        setHoldEntries(new Map(full.lines
+          .filter((line) => (line.hold_pcs ?? 0) > 0)
+          .map((line) => [line.id, { returned: '', damaged: '', notes: '' }])))
         toast('info', `${fmtPcs(res?.hold_pcs ?? 0)} pcs are still on hold.`)
       }
     }, 'Difference settled.')
@@ -783,6 +810,11 @@ export default function TransferForm({
               {activeNote.received_by_name && (
                 <span className="text-xs text-slate-500">Received by: <b>{activeNote.received_by_name}</b></span>
               )}
+              {(activeNote.received_movement_date || activeNote.received_at) && (
+                <span className="text-xs text-slate-500">
+                  Received on: <b>{activeNote.received_movement_date ?? activeNote.received_at?.slice(0, 10)}</b>
+                </span>
+              )}
             </div>
 
             {activeNote.status === 'ON_HOLD' && (
@@ -842,6 +874,7 @@ export default function TransferForm({
                       key={p.id}
                       noteId={activeNote.id}
                       filename={p.filename}
+                      onOpen={(url) => setPhotoPreview({ url, filename: p.filename })}
                       onRemove={isAdmin ? () => removePhoto(p) : undefined}
                     />
                   ))}
@@ -872,9 +905,6 @@ export default function TransferForm({
                     <Button variant="secondary" onClick={() => { setActiveNote(null); void openConfirm(activeNote); }}>
                       Receive
                     </Button>
-                    <Button onClick={() => completeNote(activeNote.id)} disabled={busy} title="Tick received correctly — post everything at the destination">
-                      Received correctly ✓
-                    </Button>
                   </>
                 )}
                 {activeNote.status === 'ON_HOLD' && (
@@ -885,6 +915,12 @@ export default function TransferForm({
               </div>
             </div>
           </div>
+        )}
+      </Modal>
+
+      <Modal open={!!photoPreview} title={photoPreview?.filename ?? 'Signed transfer copy'} onClose={() => setPhotoPreview(null)} wide>
+        {photoPreview && (
+          <img src={photoPreview.url} alt={photoPreview.filename} className="mx-auto max-h-[72vh] w-full object-contain" />
         )}
       </Modal>
 
@@ -939,9 +975,12 @@ export default function TransferForm({
               })}
             </Table>
 
-            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
               <Field label="Received by (name)" required>
                 <Input value={receivedBy} onChange={(e) => setReceivedBy(e.target.value)} placeholder="Person who received and signed" />
+              </Field>
+              <Field label="Date received" required>
+                <Input type="date" value={receivedDate} onChange={(e) => setReceivedDate(e.target.value)} />
               </Field>
               <Field label="Attach the signed transfer copy" hint="Photo or scan of the signed note (required for a difference).">
                 <Input type="file" accept="image/*" onChange={onPhotoChange} />
@@ -990,28 +1029,33 @@ export default function TransferForm({
                     )
                   }
                   const entry = holdEntries.get(l.id) ?? { returned: '', damaged: '', notes: '' }
-                  const entered = (parseInt(entry.returned, 10) || 0) + (parseInt(entry.damaged, 10) || 0)
+                  const per = lotUnit(l).per
+                  const entered = Math.round((parseFloat(entry.returned) || 0) * per)
+                    + Math.round((parseFloat(entry.damaged) || 0) * per)
                   return (
                     <tr key={l.id}>
                       <td className="px-3 py-2">{l.brand_name}</td>
                       <td className="px-3 py-2 font-mono text-xs">{l.container_code}</td>
                       <td className="px-3 py-2">{l.count_code}</td>
-                      <td className="px-3 py-2 text-sm font-semibold text-amber-700">{fmtPcs(hold)} pcs</td>
+                      <td className="px-3 py-2 text-sm font-semibold text-amber-700">{inUnits(hold, l)}<div className="text-xs font-normal">{fmtPcs(hold)} pcs</div></td>
                       <td className="px-3 py-2">
                         <Input
                           type="number"
                           min="0"
-                          max={hold}
+                          max={Math.round((hold / per) * 100) / 100}
+                          step="0.01"
                           value={entry.returned}
                           onChange={(e) => setHoldEntries((m) => new Map(m).set(l.id, { ...entry, returned: e.target.value }))}
                           className="w-24"
                         />
+                        <span className="text-[11px] text-slate-500">{lotUnit(l).label}</span>
                       </td>
                       <td className="px-3 py-2">
                         <Input
                           type="number"
                           min="0"
-                          max={hold}
+                          max={Math.round((hold / per) * 100) / 100}
+                          step="0.01"
                           value={entry.damaged}
                           onChange={(e) => setHoldEntries((m) => new Map(m).set(l.id, { ...entry, damaged: e.target.value }))}
                           className="w-24"
@@ -1041,7 +1085,12 @@ export default function TransferForm({
               {resolvingNote.photos.length ? (
                 <div className="grid grid-cols-2 gap-3">
                   {resolvingNote.photos.map((p) => (
-                    <NotePhoto key={p.id} noteId={resolvingNote.id} filename={p.filename} />
+                    <NotePhoto
+                      key={p.id}
+                      noteId={resolvingNote.id}
+                      filename={p.filename}
+                      onOpen={(url) => setPhotoPreview({ url, filename: p.filename })}
+                    />
                   ))}
                 </div>
               ) : (
@@ -1051,7 +1100,7 @@ export default function TransferForm({
 
             <div className="flex justify-end gap-2">
               <Button variant="ghost" onClick={() => setResolvingNote(null)}>Close</Button>
-              <Button onClick={submitResolve} disabled={busy}>
+              <Button onClick={submitResolve} disabled={busy || settlementOverLimit}>
                 {busy ? 'Saving…' : 'Save settlement'}
               </Button>
             </div>

@@ -7,7 +7,7 @@ import { useEffect, useMemo, useState } from 'react'
 import type { StorageType } from '../types/inventory'
 import { call, today } from '../lib/api'
 import {
-  Badge, Button, Card, Field, Input, Select, TextArea, useAsyncAction, useToast,
+  Badge, Button, Card, Field, Input, Modal, Select, Table, TextArea, useAsyncAction, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
@@ -16,6 +16,34 @@ import { PACK_TYPE_LABELS, fmtDec } from '../services/conversions'
 import { piecesTo4kgBoxes, piecesTo10kgCrates, fmtPcs } from '../services/conversions'
 import type { PackType } from '../types/inventory'
 import type { ContainerCodeStatus } from '../types/api'
+import { httpClient } from '../services/httpClient'
+import { useAuth } from '../services/authStore'
+
+interface ImportReceipt {
+  id: string
+  brand_id: number
+  container_id: number
+  branch_id: number
+  storage_location_id: number
+  movement_date: string
+  notes: string | null
+  status: string
+  created_at: string
+  created_by_user_id: number | null
+  brand_name?: string
+  container_code: string
+  line_count?: number
+  total_pcs?: number
+}
+
+interface ImportReceiptMovement {
+  count_code: string
+  pack_type: PackType
+  pack_qty: number | null
+  loose_kg: number | null
+  delta_pcs: number
+  voided_at?: string | null
+}
 
 interface Line {
   key: number
@@ -46,6 +74,7 @@ export default function ImportContainerForm({
 }) {
   const toast = useToast()
   const { busy, run } = useAsyncAction()
+  const user = useAuth((s) => s.user)
 
   const [brandId, setBrandId] = useState<BrandSel>('')
   const [newBrand, setNewBrand] = useState('')
@@ -61,12 +90,124 @@ export default function ImportContainerForm({
   const [newBranchType, setNewBranchType] = useState<StorageType>('WAREHOUSE')
   const [newStorageName, setNewStorageName] = useState('')
   const [lines, setLines] = useState<Line[]>([newLine('20')])
+  const [receiptRows, setReceiptRows] = useState<ImportReceipt[]>([])
+  const [receiptReload, setReceiptReload] = useState(0)
+  const [receiptLoading, setReceiptLoading] = useState(true)
+  const [receiptLoadError, setReceiptLoadError] = useState('')
+  const [editingReceipt, setEditingReceipt] = useState<ImportReceipt | null>(null)
+  const [editArrival, setEditArrival] = useState('')
+  const [editNotes, setEditNotes] = useState('')
+  const [editBranchId, setEditBranchId] = useState<number | ''>('')
+  const [editStorageId, setEditStorageId] = useState<number | ''>('')
+  const [editLines, setEditLines] = useState<Line[]>([])
+  const [editLoading, setEditLoading] = useState(false)
 
   const storages = useMemo(
     () => storageForBranch(masters, typeof branchId === 'number' ? branchId : null),
     [masters, branchId],
   )
   const countOptions = masters.counts.map((c) => c.code)
+  const editStorages = storageForBranch(masters, editBranchId || null)
+
+  useEffect(() => {
+    let alive = true
+    setReceiptLoading(true)
+    setReceiptLoadError('')
+    httpClient.importReceipts.list()
+      .then((result) => { if (alive) setReceiptRows(result.data as ImportReceipt[]) })
+      .catch((error) => {
+        if (alive) setReceiptLoadError(error instanceof Error ? error.message : String(error))
+      })
+      .finally(() => { if (alive) setReceiptLoading(false) })
+    return () => { alive = false }
+  }, [receiptReload])
+
+  function canEditReceipt(receipt: ImportReceipt) {
+    if (user?.role === 'ADMIN') return true
+    if (user?.role !== 'OPERATOR' || receipt.created_by_user_id !== user.id) return false
+    const createdAt = Date.parse(receipt.created_at)
+    return Number.isFinite(createdAt) && Date.now() - createdAt <= 3 * 24 * 60 * 60 * 1000
+  }
+
+  async function openReceiptEdit(receipt: ImportReceipt) {
+    setEditLoading(true)
+    try {
+      const result = await httpClient.importReceipts.detail(receipt.id)
+      const detail = result.data as ImportReceipt & { lines: ImportReceiptMovement[] }
+      const activeLines = detail.lines.filter((line) => !line.voided_at)
+      setEditingReceipt(detail)
+      setEditArrival(detail.movement_date)
+      setEditNotes(detail.notes ?? '')
+      setEditBranchId(detail.branch_id)
+      setEditStorageId(detail.storage_location_id)
+      setEditLines(activeLines.map((line) => {
+        const qty = line.pack_qty ?? (
+          line.pack_type === 'BOX_4KG' ? piecesTo4kgBoxes(line.delta_pcs, line.count_code)
+            : line.pack_type === 'CRATE_10KG' ? piecesTo10kgCrates(line.delta_pcs, line.count_code)
+              : line.delta_pcs
+        )
+        return {
+          key: lineSeq++,
+          count_code: line.count_code,
+          pack_type: line.pack_type,
+          pack_qty: String(qty),
+          loose_kg: line.loose_kg == null ? '' : String(line.loose_kg),
+        }
+      }))
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not load import receipt details.')
+    } finally {
+      setEditLoading(false)
+    }
+  }
+
+  async function saveReceiptEdit() {
+    if (!editingReceipt || !editBranchId || !editStorageId) {
+      toast('error', 'Select a branch and storage location.')
+      return
+    }
+    const payloadLines = editLines.map((line) => {
+      const packQty = Number(line.pack_qty) || 0
+      const pcs = linePieces(line.pack_type, packQty, line.count_code)
+      return {
+        count_code: line.count_code,
+        pack_type: line.pack_type,
+        pack_qty: packQty || null,
+        loose_kg: line.pack_type === 'LOOSE_KG' ? Number(line.loose_kg) || null : null,
+        pcs,
+      }
+    }).filter((line) => line.pcs > 0)
+    if (!payloadLines.length) {
+      toast('error', 'Add at least one receipt line with quantity.')
+      return
+    }
+    await run(async () => {
+      await httpClient.importReceipts.update(editingReceipt.id, {
+        brand_id: editingReceipt.brand_id,
+        container_code: editingReceipt.container_code,
+        arrival_date: editArrival,
+        notes: editNotes.trim() || null,
+        branch_id: editBranchId,
+        storage_location_id: editStorageId,
+        lines: payloadLines,
+      })
+      setEditingReceipt(null)
+      setReceiptReload((value) => value + 1)
+      onSaved()
+    }, 'Import receipt corrected. A ledger reversal was recorded.')
+  }
+
+  async function deleteReceipt(receipt: ImportReceipt) {
+    if (!window.confirm(`Void import receipt ${receipt.container_code} from ${receipt.movement_date}? The server will block this if later stock movements depend on it.`)) return
+    try {
+      await httpClient.importReceipts.delete(receipt.id)
+      setReceiptReload((value) => value + 1)
+      onSaved()
+      toast('success', 'Import receipt voided.')
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not void import receipt.')
+    }
+  }
 
   // Live duplicate-container warning
   useEffect(() => {
@@ -160,6 +301,7 @@ export default function ImportContainerForm({
         setNewBranchCode('')
         setNewStorageName('')
       }
+      setReceiptReload((value) => value + 1)
       onSaved()
     }, `Imported ${fmtPcs(totalPcs)} pcs into container "${code.trim()}" (auto-backup taken).`)
   }
@@ -385,6 +527,140 @@ export default function ImportContainerForm({
           </Button>
         </div>
       </Card>
+
+      <Card title="Import receipt history">
+        {receiptLoadError && <p className="mb-3 text-sm text-red-700">{receiptLoadError}</p>}
+        {receiptLoading ? (
+          <p className="text-sm text-slate-500">Loading import history…</p>
+        ) : receiptRows.length ? (
+          <Table headers={['Date', 'Brand', 'Container', 'Branch', 'Lines', 'Imported', 'Status', 'Actions']}>
+            {receiptRows.map((receipt) => {
+              const brand = masters.brands.find((item) => item.id === receipt.brand_id)?.name ?? `Brand #${receipt.brand_id}`
+              const branch = masters.branches.find((item) => item.id === receipt.branch_id)?.name ?? `Branch #${receipt.branch_id}`
+              return (
+                <tr key={receipt.id} className="hover:bg-slate-50">
+                  <td className="px-3 py-2 text-xs">{receipt.movement_date}</td>
+                  <td className="px-3 py-2">{brand}</td>
+                  <td className="px-3 py-2 font-mono text-xs">{receipt.container_code}</td>
+                  <td className="px-3 py-2 text-xs">{branch}</td>
+                  <td className="px-3 py-2 text-center">{receipt.line_count ?? 0}</td>
+                  <td className="px-3 py-2 font-semibold">{fmtPcs(receipt.total_pcs ?? 0)} pcs</td>
+                  <td className="px-3 py-2"><Badge tone={receipt.status === 'VOIDED' ? 'red' : receipt.status === 'EDITED' ? 'amber' : 'green'}>{receipt.status}</Badge></td>
+                  <td className="px-3 py-2 text-right">
+                    <div className="flex justify-end gap-1">
+                      {receipt.status !== 'VOIDED' && canEditReceipt(receipt) && (
+                        <Button variant="ghost" onClick={() => void openReceiptEdit(receipt)} className="px-2 py-1 text-xs">
+                          Edit
+                        </Button>
+                      )}
+                      {receipt.status !== 'VOIDED' && user?.role === 'ADMIN' && (
+                        <Button variant="danger" onClick={() => void deleteReceipt(receipt)} className="px-2 py-1 text-xs">
+                          Void
+                        </Button>
+                      )}
+                    </div>
+                  </td>
+                </tr>
+              )
+            })}
+          </Table>
+        ) : <p className="text-sm text-slate-500">No import receipts recorded yet.</p>}
+      </Card>
+
+      <Modal
+        open={!!editingReceipt}
+        title={`Correct import ${editingReceipt?.container_code ?? ''}`}
+        onClose={() => setEditingReceipt(null)}
+        wide
+      >
+        {editingReceipt && (
+          <div className="space-y-4">
+            <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
+              <Field label="Brand">
+                <Input readOnly value={masters.brands.find((item) => item.id === editingReceipt.brand_id)?.name ?? ''} />
+              </Field>
+              <Field label="Container / shipment ID">
+                <Input readOnly value={editingReceipt.container_code} />
+              </Field>
+              <Field label="Receipt date" required>
+                <Input type="date" value={editArrival} onChange={(event) => setEditArrival(event.target.value)} />
+              </Field>
+              <Field label="Notes">
+                <TextArea value={editNotes} onChange={(event) => setEditNotes(event.target.value)} />
+              </Field>
+              <Field label="Branch" required>
+                <Select
+                  value={editBranchId}
+                  onChange={(event) => {
+                    setEditBranchId(Number(event.target.value))
+                    setEditStorageId('')
+                  }}
+                >
+                  <option value="">— select branch —</option>
+                  {masters.branches.map((branch) => <option key={branch.id} value={branch.id}>{branch.name} ({branch.code})</option>)}
+                </Select>
+              </Field>
+              <Field label="Storage location" required>
+                <Select
+                  value={editStorageId}
+                  onChange={(event) => setEditStorageId(event.target.value ? Number(event.target.value) : '')}
+                  disabled={!editBranchId}
+                >
+                  <option value="">— select storage —</option>
+                  {editStorages.map((storage) => <option key={storage.id} value={storage.id}>{storage.name}</option>)}
+                </Select>
+              </Field>
+            </div>
+            <div className="flex items-center justify-between">
+              <h3 className="text-sm font-bold">Receipt lines</h3>
+              <Button variant="secondary" onClick={() => setEditLines((current) => [...current, newLine(countOptions[0] ?? '20')])}>
+                ＋ Add line
+              </Button>
+            </div>
+            {editLoading ? <p className="text-sm text-slate-500">Loading receipt…</p> : (
+              <div className="space-y-2">
+                {editLines.map((line) => {
+                  const qty = Number(line.pack_qty) || 0
+                  const pcs = linePieces(line.pack_type, qty, line.count_code)
+                  return (
+                    <div key={line.key} className="grid grid-cols-12 items-center gap-2">
+                      <div className="col-span-2">
+                        <Select value={line.count_code} onChange={(event) => setEditLines((current) => current.map((item) => item.key === line.key ? { ...item, count_code: event.target.value } : item))}>
+                          {countOptions.map((count) => <option key={count} value={count}>{count}</option>)}
+                        </Select>
+                      </div>
+                      <div className="col-span-3">
+                        <Select value={line.pack_type} onChange={(event) => setEditLines((current) => current.map((item) => item.key === line.key ? { ...item, pack_type: event.target.value as PackType } : item))}>
+                          {(Object.keys(PACK_TYPE_LABELS) as PackType[]).map((pack) => <option key={pack} value={pack}>{PACK_TYPE_LABELS[pack]}</option>)}
+                        </Select>
+                      </div>
+                      <div className="col-span-2">
+                        <Input type="number" min="0" step="any" value={line.pack_qty} onChange={(event) => setEditLines((current) => current.map((item) => item.key === line.key ? { ...item, pack_qty: event.target.value } : item))} />
+                      </div>
+                      <div className="col-span-2 text-xs font-semibold">{fmtPcs(pcs)} pcs</div>
+                      <div className="col-span-2">
+                        {line.pack_type === 'LOOSE_KG' && (
+                          <Input type="number" min="0" step="any" placeholder="kg (optional)" value={line.loose_kg} onChange={(event) => setEditLines((current) => current.map((item) => item.key === line.key ? { ...item, loose_kg: event.target.value } : item))} />
+                        )}
+                      </div>
+                      <div className="col-span-1 text-right">
+                        <Button variant="ghost" disabled={editLines.length <= 1} onClick={() => setEditLines((current) => current.filter((item) => item.key !== line.key))}>✕</Button>
+                      </div>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+            <p className="rounded border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
+              The server will allow this correction only for the receipt owner within three days, or for an admin at any time. Later stock movements must be corrected first.
+            </p>
+            <div className="flex justify-end gap-2">
+              <Button variant="ghost" onClick={() => setEditingReceipt(null)}>Cancel</Button>
+              <Button onClick={() => void saveReceiptEdit()} disabled={busy || editLoading}>{busy ? 'Saving…' : 'Save correction'}</Button>
+            </div>
+          </div>
+        )}
+      </Modal>
     </div>
   )
 }

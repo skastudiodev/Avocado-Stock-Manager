@@ -165,6 +165,12 @@ export interface MtPurchaseOrder {
   returned_pcs: number
   status: PoStatus
   created_at: string
+  created_by_user_id?: number | null
+  received_at?: string | null
+  received_by_user_id?: number | null
+  received_modified_at?: string | null
+  received_modified_by?: number | null
+  grn_date?: string | null
   // Joined display fields
   brand_name?: string
   container_code?: string
@@ -468,6 +474,7 @@ export interface TransferNote {
   completed_by_user_id: number | null
   received_by_name: string | null
   received_at: string | null
+  received_movement_date?: string | null
   received_notes: string | null
   all_ok: number
   hold_pcs: number

@@ -118,7 +118,14 @@ CREATE TABLE IF NOT EXISTS mt_purchase_orders (
   returned_pcs          INTEGER NOT NULL DEFAULT 0,
   status                TEXT NOT NULL DEFAULT 'DISPATCHED' CHECK (status IN ('DISPATCHED','RECEIVED')),
   created_at            TEXT NOT NULL DEFAULT (datetime('now')),
-  received_at           TEXT
+  received_at           TEXT,
+  created_by_user_id    INTEGER REFERENCES users(id),
+  last_modified_at      TEXT,
+  last_modified_by      INTEGER REFERENCES users(id),
+  received_by_user_id   INTEGER REFERENCES users(id),
+  received_modified_at  TEXT,
+  received_modified_by  INTEGER REFERENCES users(id),
+  voided_at             TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_po_status ON mt_purchase_orders(status);
@@ -136,10 +143,45 @@ CREATE TABLE IF NOT EXISTS mt_po_lines (
   dispatched_pcs        INTEGER NOT NULL,
   received_pcs          INTEGER NOT NULL DEFAULT 0,
   qc_loss_pcs           INTEGER NOT NULL DEFAULT 0,
-  returned_pcs          INTEGER NOT NULL DEFAULT 0
+  returned_pcs          INTEGER NOT NULL DEFAULT 0,
+  superseded_at         TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_po_lines ON mt_po_lines(po_id);
+
+-- Import receipt headers group the append-only IMPORT movement rows so one
+-- receipt can be corrected without touching other receipts on a shared container.
+CREATE TABLE IF NOT EXISTS import_receipts (
+  id                    TEXT PRIMARY KEY,
+  container_id          INTEGER NOT NULL REFERENCES containers(id),
+  branch_id             INTEGER NOT NULL REFERENCES branches(id),
+  storage_location_id   INTEGER NOT NULL REFERENCES storage_locations(id),
+  movement_date         TEXT NOT NULL,
+  notes                 TEXT,
+  status                TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','EDITED','VOIDED')),
+  created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+  created_by_user_id    INTEGER REFERENCES users(id),
+  last_modified_at      TEXT,
+  last_modified_by      INTEGER REFERENCES users(id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_import_receipts_container ON import_receipts(container_id);
+CREATE INDEX IF NOT EXISTS idx_import_receipts_date ON import_receipts(movement_date);
+
+-- Immutable before/after snapshots for correction and void operations.
+CREATE TABLE IF NOT EXISTS inventory_correction_audit (
+  id            INTEGER PRIMARY KEY AUTOINCREMENT,
+  entity_type   TEXT NOT NULL,
+  entity_id     TEXT NOT NULL,
+  action        TEXT NOT NULL,
+  actor_user_id INTEGER REFERENCES users(id),
+  occurred_at   TEXT NOT NULL DEFAULT (datetime('now')),
+  before_json   TEXT,
+  after_json    TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_correction_audit_entity
+  ON inventory_correction_audit(entity_type, entity_id, occurred_at);
 
 -- ---------------------------------------------------------------------------
 -- Append-only stock ledger
@@ -274,6 +316,7 @@ CREATE TABLE IF NOT EXISTS transfer_notes (
   completed_by_user_id  INTEGER REFERENCES users(id),
   received_by_name      TEXT,                                    -- who signed at destination
   received_at           TEXT,
+  received_movement_date TEXT,
   received_notes        TEXT,                                    -- receiver's remarks on the signed copy
   all_ok                INTEGER NOT NULL DEFAULT 0 CHECK (all_ok IN (0,1)), -- "received correctly" tick
   hold_pcs              INTEGER NOT NULL DEFAULT 0,              -- pcs still in transit (unsettled)

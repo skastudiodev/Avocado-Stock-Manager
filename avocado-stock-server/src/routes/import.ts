@@ -4,8 +4,11 @@
 
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { authenticate, operatorOrAdmin } from '../middleware/auth.js';
-import { recordImport, listInventory } from '../services/ledger.js';
+import { authenticate, adminOnly, operatorOrAdmin, anyAuth } from '../middleware/auth.js';
+import {
+  recordImport, correctImportReceipt, voidImportReceipt,
+  listImportReceipts, getImportReceiptDetail,
+} from '../services/ledger.js';
 import type { ImportInput } from '../types/inventory.js';
 
 const importSchema = z.object({
@@ -25,6 +28,16 @@ const importSchema = z.object({
 });
 
 export async function importRoutes(app: FastifyInstance) {
+  app.get('/api/import/receipts', { preHandler: [authenticate, anyAuth] }, async (_req, reply) => {
+    return reply.send({ ok: true, data: listImportReceipts() });
+  });
+
+  app.get('/api/import/receipts/:id', { preHandler: [authenticate, anyAuth] }, async (req, reply) => {
+    const receipt = getImportReceiptDetail((req.params as any).id);
+    if (!receipt) return reply.code(404).send({ ok: false, error: 'Import receipt not found.' });
+    return reply.send({ ok: true, data: receipt });
+  });
+
   // POST /api/import
   app.post('/api/import', {
     preHandler: [authenticate, operatorOrAdmin],
@@ -64,6 +77,25 @@ export async function importRoutes(app: FastifyInstance) {
     if (!result.ok) {
       return reply.code(400).send({ ok: false, error: result.error });
     }
+    return reply.send({ ok: true, data: result });
+  });
+
+  app.patch('/api/import/receipts/:id', {
+    preHandler: [authenticate, operatorOrAdmin],
+  }, async (req, reply) => {
+    const input = importSchema.parse(req.body) as ImportInput;
+    const authReq = req as any;
+    const result = correctImportReceipt((req.params as any).id, input, authReq.user.id, authReq.user.role);
+    if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
+    return reply.send({ ok: true, data: result });
+  });
+
+  app.delete('/api/import/receipts/:id', {
+    preHandler: [authenticate, adminOnly],
+  }, async (req, reply) => {
+    const authReq = req as any;
+    const result = voidImportReceipt((req.params as any).id, authReq.user.id, authReq.user.role);
+    if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });
   });
 }

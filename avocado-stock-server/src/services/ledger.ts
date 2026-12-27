@@ -179,6 +179,53 @@ function getContainerBrand(containerId: number): number {
   return c.brand_id
 }
 
+function generateCorrectionId(prefix: 'I'): string {
+  const now = new Date()
+  const pad = (n: number) => String(n).padStart(2, '0')
+  const stamp = `${now.getFullYear()}${pad(now.getMonth() + 1)}${pad(now.getDate())}`
+  return `${prefix}-${stamp}-${Math.random().toString(36).substring(2, 8).toUpperCase()}`
+}
+
+function auditCorrection(
+  entityType: 'IMPORT' | 'MT_PO' | 'MT_GRN',
+  entityId: string | number,
+  action: string,
+  userId: number | undefined,
+  before: unknown,
+  after: unknown,
+): void {
+  run(
+    `INSERT INTO inventory_correction_audit
+       (entity_type, entity_id, action, actor_user_id, before_json, after_json)
+     VALUES ($type, $id, $action, $user, $before, $after)`,
+    {
+      type: entityType,
+      id: String(entityId),
+      action,
+      user: userId ?? null,
+      before: before == null ? null : JSON.stringify(before),
+      after: after == null ? null : JSON.stringify(after),
+    },
+  )
+}
+
+function assertCorrectionPermission(
+  createdAt: string,
+  createdByUserId: number | null,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+  action: 'edit' | 'void',
+): void {
+  if (userRole === 'ADMIN') return
+  const createdAtMs = Date.parse(createdAt)
+  const ageDays = (Date.now() - createdAtMs) / (1000 * 60 * 60 * 24)
+  if (!Number.isFinite(createdAtMs) || userRole !== 'OPERATOR' || createdByUserId !== userId || ageDays > 3) {
+    throw new LedgerError(
+      `${action === 'edit' ? 'Edit' : 'Void'} window expired (3 days) or not the record owner. Only admin can ${action}.`,
+    )
+  }
+}
+
 // ---------------------------------------------------------------------------
 // Mutation result type
 // ---------------------------------------------------------------------------
@@ -202,6 +249,7 @@ export interface MutationResult {
 export function recordImport(input: ImportInput, userId?: number): MutationResult {
   const backup = createBackupSafe('before-import')
   return transact(() => {
+    const receiptId = generateCorrectionId('I')
     const existing = get<{ id: number; brand_id: number }>(
       `SELECT id, brand_id FROM containers WHERE container_code = $code COLLATE NOCASE`,
       { code: input.container_code.trim() },
@@ -229,6 +277,21 @@ export function recordImport(input: ImportInput, userId?: number): MutationResul
       containerId = Number(res.lastInsertRowid)
     }
 
+    run(
+      `INSERT INTO import_receipts
+         (id, container_id, branch_id, storage_location_id, movement_date, notes, created_by_user_id)
+       VALUES ($id, $container, $branch, $storage, $date, $notes, $user)`,
+      {
+        id: receiptId,
+        container: containerId,
+        branch: input.branch_id,
+        storage: input.storage_location_id,
+        date: input.arrival_date,
+        notes: input.notes ?? null,
+        user: userId ?? null,
+      },
+    )
+
     for (const line of input.lines) {
       const pcs = roundPcs(line.pcs)
       if (pcs <= 0) continue
@@ -254,9 +317,250 @@ export function recordImport(input: ImportInput, userId?: number): MutationResul
         delta_pcs: pcs,
         movement_date: input.arrival_date,
         created_by_user_id: userId ?? null,
+        txn_group: receiptId,
       })
     }
-    return { ok: true, backup: backup.name, container_id: containerId }
+    return { ok: true, backup: backup.name, container_id: containerId, txn_group: receiptId }
+  })
+}
+
+interface ImportReceiptRow {
+  id: string
+  container_id: number
+  branch_id: number
+  storage_location_id: number
+  movement_date: string
+  notes: string | null
+  status: string
+  created_at: string
+  created_by_user_id: number | null
+  brand_id: number
+  container_code: string
+  line_count?: number
+  total_pcs?: number
+}
+
+export interface ImportReceiptDetail extends ImportReceiptRow {
+  lines: StockMovement[]
+}
+
+export function listImportReceipts(): ImportReceiptRow[] {
+  return all<ImportReceiptRow>(
+    `SELECT r.*, c.brand_id, c.container_code,
+            (SELECT COUNT(*) FROM stock_movements m
+              WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL) AS line_count,
+            (SELECT COALESCE(SUM(m.delta_pcs), 0) FROM stock_movements m
+              WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL) AS total_pcs
+       FROM import_receipts r
+       JOIN containers c ON c.id = r.container_id
+      ORDER BY r.movement_date DESC, r.created_at DESC
+      LIMIT 500`,
+  )
+}
+
+export function getImportReceiptDetail(receiptId: string): ImportReceiptDetail | null {
+  const header = get<ImportReceiptRow>(
+    `SELECT r.*, c.brand_id, c.container_code
+       FROM import_receipts r
+       JOIN containers c ON c.id = r.container_id
+      WHERE r.id = $id`,
+    { id: receiptId },
+  )
+  if (!header) return null
+  const lines = all<StockMovement>(
+    `SELECT * FROM stock_movements
+      WHERE txn_group = $id AND movement_type = 'IMPORT'
+      ORDER BY id`,
+    { id: receiptId },
+  )
+  return { ...header, lines }
+}
+
+function assertImportLineReversible(movement: StockMovement, receiptId: string): void {
+  const laterMovement = get<{ id: number; movement_type: string }>(
+    `SELECT id, movement_type FROM stock_movements
+      WHERE container_id = $container
+        AND count_code = $count AND pack_type = $pack AND delta_pcs <> 0
+        AND ((to_branch_id = $branch AND to_storage_id = $storage)
+          OR (from_branch_id = $branch AND from_storage_id = $storage))
+        AND (created_at > $created OR (created_at = $created AND id > $movement_id))
+        AND txn_group IS NOT $receipt
+        AND voided_at IS NULL
+      ORDER BY id LIMIT 1`,
+    {
+      container: movement.container_id,
+      count: movement.count_code,
+      pack: movement.pack_type,
+      branch: movement.to_branch_id,
+      storage: movement.to_storage_id,
+      created: movement.created_at,
+      movement_id: movement.id,
+      receipt: receiptId,
+    },
+  )
+  if (laterMovement) {
+    throw new LedgerError(
+      `Cannot reverse import safely: later ${laterMovement.movement_type} movement #${laterMovement.id} ` +
+        `affects this receipt's stock lot. Correct the later transactions first.`,
+    )
+  }
+}
+
+/** Correct one import receipt; the shared container identity is immutable. */
+export function correctImportReceipt(
+  receiptId: string,
+  input: ImportInput,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  const authorizedReceipt = get<ImportReceiptRow>(
+    `SELECT r.*, c.brand_id, c.container_code
+       FROM import_receipts r JOIN containers c ON c.id = r.container_id
+      WHERE r.id = $id`,
+    { id: receiptId },
+  )
+  if (!authorizedReceipt) throw new LedgerError(`Import receipt ${receiptId} not found.`)
+  assertCorrectionPermission(
+    authorizedReceipt.created_at,
+    authorizedReceipt.created_by_user_id,
+    userId,
+    userRole,
+    'edit',
+  )
+  const backup = createBackupSafe('before-import-correction')
+  return transact(() => {
+    const receipt = get<ImportReceiptRow>(
+      `SELECT r.*, c.brand_id, c.container_code
+         FROM import_receipts r JOIN containers c ON c.id = r.container_id
+        WHERE r.id = $id`,
+      { id: receiptId },
+    )
+    if (!receipt) throw new LedgerError(`Import receipt ${receiptId} not found.`)
+    assertCorrectionPermission(receipt.created_at, receipt.created_by_user_id, userId, userRole, 'edit')
+    if (receipt.status === 'VOIDED') throw new LedgerError('Cannot edit a voided import receipt.')
+    if (
+      receipt.brand_id !== input.brand_id ||
+      receipt.container_code.toLocaleLowerCase() !== input.container_code.trim().toLocaleLowerCase()
+    ) {
+      throw new LedgerError('Container identity cannot be changed in a receipt correction; create a separate import instead.')
+    }
+
+    const before = getImportReceiptDetail(receiptId)
+    const oldMovements = all<StockMovement>(
+      `SELECT * FROM stock_movements
+        WHERE txn_group = $id AND movement_type = 'IMPORT' AND voided_at IS NULL`,
+      { id: receiptId },
+    )
+    for (const movement of oldMovements) {
+      assertImportLineReversible(movement, receiptId)
+      applyDelta(
+        {
+          brand_id: movement.brand_id,
+          container_id: movement.container_id,
+          branch_id: movement.to_branch_id!,
+          storage_location_id: movement.to_storage_id!,
+          count_code: movement.count_code,
+          pack_type: movement.pack_type,
+        },
+        -movement.delta_pcs,
+      )
+    }
+    run(
+      `UPDATE stock_movements SET voided_at = datetime('now')
+        WHERE txn_group = $id AND movement_type = 'IMPORT' AND voided_at IS NULL`,
+      { id: receiptId },
+    )
+
+    for (const line of input.lines) {
+      const pcs = roundPcs(line.pcs)
+      if (pcs <= 0) continue
+      applyDelta(
+        {
+          brand_id: receipt.brand_id,
+          container_id: receipt.container_id,
+          branch_id: input.branch_id,
+          storage_location_id: input.storage_location_id,
+          count_code: line.count_code,
+          pack_type: line.pack_type,
+        },
+        pcs,
+      )
+      insertMovement({
+        movement_type: 'IMPORT',
+        brand_id: receipt.brand_id,
+        container_id: receipt.container_id,
+        to_branch_id: input.branch_id,
+        to_storage_id: input.storage_location_id,
+        count_code: line.count_code,
+        pack_type: line.pack_type,
+        pack_qty: line.pack_qty,
+        loose_kg: line.loose_kg,
+        delta_pcs: pcs,
+        movement_date: input.arrival_date,
+        created_by_user_id: userId,
+        txn_group: receiptId,
+      })
+    }
+    run(
+      `UPDATE import_receipts
+          SET branch_id = $branch, storage_location_id = $storage,
+              movement_date = $date, notes = $notes, status = 'EDITED',
+              last_modified_at = datetime('now'), last_modified_by = $user
+        WHERE id = $id`,
+      {
+        id: receiptId,
+        branch: input.branch_id,
+        storage: input.storage_location_id,
+        date: input.arrival_date,
+        notes: input.notes ?? null,
+        user: userId,
+      },
+    )
+    const after = getImportReceiptDetail(receiptId)
+    auditCorrection('IMPORT', receiptId, 'CORRECTED', userId, before, after)
+    return { ok: true, backup: backup.name, txn_group: receiptId }
+  })
+}
+
+export function voidImportReceipt(
+  receiptId: string,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  if (userRole !== 'ADMIN') throw new LedgerError('Only admins can void import receipts.')
+  const backup = createBackupSafe('before-import-void')
+  return transact(() => {
+    const receipt = getImportReceiptDetail(receiptId)
+    if (!receipt) throw new LedgerError(`Import receipt ${receiptId} not found.`)
+    if (receipt.status === 'VOIDED') throw new LedgerError('Import receipt already voided.')
+    const active = receipt.lines.filter((movement) => movement.voided_at == null)
+    for (const movement of active) {
+      assertImportLineReversible(movement, receiptId)
+      applyDelta(
+        {
+          brand_id: movement.brand_id,
+          container_id: movement.container_id,
+          branch_id: movement.to_branch_id!,
+          storage_location_id: movement.to_storage_id!,
+          count_code: movement.count_code,
+          pack_type: movement.pack_type,
+        },
+        -movement.delta_pcs,
+      )
+    }
+    run(
+      `UPDATE stock_movements SET voided_at = datetime('now')
+        WHERE txn_group = $id AND movement_type = 'IMPORT' AND voided_at IS NULL`,
+      { id: receiptId },
+    )
+    run(
+      `UPDATE import_receipts
+          SET status = 'VOIDED', last_modified_at = datetime('now'), last_modified_by = $user
+        WHERE id = $id`,
+      { id: receiptId, user: userId },
+    )
+    auditCorrection('IMPORT', receiptId, 'VOIDED', userId, receipt, null)
+    return { ok: true, backup: backup.name }
   })
 }
 
@@ -448,10 +752,10 @@ export function dispatchAgainstPo(input: PoDispatchInput, userId?: number): Muta
     const res = run(
       `INSERT INTO mt_purchase_orders
           (po_number, invoice_number, party_id, container_id, brand_id, branch_id,
-           storage_location_id, count_code, dispatched_pcs, status)
+           storage_location_id, count_code, dispatched_pcs, status, created_by_user_id)
         VALUES
           ($po_number, $invoice_number, $party_id, $container_id, $brand_id,
-           $branch_id, $storage_location_id, $count_code, $dispatched_pcs, 'DISPATCHED')`,
+           $branch_id, $storage_location_id, $count_code, $dispatched_pcs, 'DISPATCHED', $user)`,
       {
         po_number: input.po_number.trim(),
         invoice_number: (input.invoice_number ?? '').trim() || null,
@@ -462,6 +766,7 @@ export function dispatchAgainstPo(input: PoDispatchInput, userId?: number): Muta
         storage_location_id: head.storage_location_id,
         count_code: head.count_code,
         dispatched_pcs: totalPcs,
+        user: userId ?? null,
       },
     )
     const poId = Number(res.lastInsertRowid)
@@ -514,11 +819,12 @@ export function dispatchAgainstPo(input: PoDispatchInput, userId?: number): Muta
 export function recordPoReceipt(input: PoReceiptInput, userId?: number): MutationResult {
   const backup = createBackupSafe('before-po-receipt')
   return transact(() => {
-    const po = get<MtPurchaseOrder>(
+    const po = get<PurchaseOrderAuditRow>(
       `SELECT * FROM mt_purchase_orders WHERE id = $id`,
       { id: input.po_id },
     )
     if (!po) throw new LedgerError(`PO #${input.po_id} not found`)
+    if (po.voided_at) throw new LedgerError(`PO "${po.po_number}" has been voided.`)
     if (po.status !== 'DISPATCHED') throw new LedgerError(`PO "${po.po_number}" is already reconciled.`)
 
     const received = roundPcs(input.received_pcs)
@@ -601,9 +907,10 @@ export function recordPoReceipt(input: PoReceiptInput, userId?: number): Mutatio
       `UPDATE mt_purchase_orders
           SET received_pcs = $r, qc_loss_pcs = $q, returned_pcs = $ret,
               invoice_number = COALESCE($inv, invoice_number),
-              status = 'RECEIVED', received_at = datetime('now')
+              status = 'RECEIVED', received_at = datetime('now'),
+              received_by_user_id = $user
         WHERE id = $id`,
-      { id: po.id, r: received, q: qc, ret: returned, inv: (input.invoice_number ?? '').trim() || null },
+      { id: po.id, r: received, q: qc, ret: returned, inv: (input.invoice_number ?? '').trim() || null, user: userId ?? null },
     )
     return { ok: true, backup: backup.name }
   })
@@ -1366,6 +1673,115 @@ export function dashboard(filters: StockFilters = {}): DashboardData {
 // PO queries
 // ---------------------------------------------------------------------------
 
+interface PurchaseOrderAuditRow extends MtPurchaseOrder {
+  received_at: string | null
+  created_by_user_id: number | null
+  last_modified_at: string | null
+  last_modified_by: number | null
+  received_by_user_id: number | null
+  received_modified_at: string | null
+  received_modified_by: number | null
+  voided_at: string | null
+}
+
+function getPurchaseOrderSnapshot(poId: number): unknown {
+  const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+  if (!po) return null
+  return {
+    po,
+    lines: all(`SELECT * FROM mt_po_lines WHERE po_id = $id ORDER BY id`, { id: poId }),
+    movements: all(
+      `SELECT * FROM stock_movements WHERE po_id = $id ORDER BY id`,
+      { id: poId },
+    ),
+  }
+}
+
+/**
+ * Returned MIX is the only GRN entry that changes stock. It can be reversed
+ * only while that exact lot has not been touched by later ledger movements.
+ */
+function reversePoReceipt(poId: number, userId?: number): void {
+  const returnMovements = all<StockMovement>(
+    `SELECT * FROM stock_movements
+      WHERE po_id = $id AND movement_type = 'MT_RETURN_MIX' AND voided_at IS NULL`,
+    { id: poId },
+  )
+  for (const movement of returnMovements) {
+    const laterMovement = get<{ id: number; movement_type: string }>(
+      `SELECT id, movement_type FROM stock_movements
+        WHERE container_id = $container
+          AND count_code = $count
+          AND pack_type = $pack
+          AND delta_pcs <> 0
+          AND ((to_branch_id = $branch AND to_storage_id = $storage)
+            OR (from_branch_id = $branch AND from_storage_id = $storage))
+          AND (created_at > $created OR (created_at = $created AND id > $movement_id))
+          AND po_id IS NOT $po
+          AND voided_at IS NULL
+        ORDER BY id LIMIT 1`,
+      {
+        container: movement.container_id,
+        branch: movement.to_branch_id,
+        storage: movement.to_storage_id,
+        count: movement.count_code,
+        pack: movement.pack_type,
+        created: movement.created_at,
+        movement_id: movement.id,
+        po: poId,
+      },
+    )
+    if (laterMovement) {
+      throw new LedgerError(
+        `Cannot reverse GRN safely: returned stock was affected by later ${laterMovement.movement_type} movement #${laterMovement.id}.`,
+      )
+    }
+    const stock = get<{ qty_pcs: number }>(
+      `SELECT qty_pcs FROM inventory
+        WHERE container_id = $container AND branch_id = $branch
+          AND storage_location_id = $storage AND count_code = $count AND pack_type = $pack`,
+      {
+        container: movement.container_id,
+        branch: movement.to_branch_id,
+        storage: movement.to_storage_id,
+        count: movement.count_code,
+        pack: movement.pack_type,
+      },
+    )
+    if (!stock || stock.qty_pcs < movement.delta_pcs) {
+      throw new LedgerError(
+        `Cannot reverse GRN safely: ${movement.delta_pcs} returned MIX pcs are not available in the original location.`,
+      )
+    }
+    applyDelta(
+      {
+        brand_id: movement.brand_id,
+        container_id: movement.container_id,
+        branch_id: movement.to_branch_id!,
+        storage_location_id: movement.to_storage_id!,
+        count_code: movement.count_code,
+        pack_type: movement.pack_type,
+      },
+      -movement.delta_pcs,
+    )
+  }
+  run(
+    `UPDATE stock_movements SET voided_at = datetime('now')
+      WHERE po_id = $id
+        AND movement_type IN ('MT_RECEIVED','MT_QC_LOSS','MT_RETURN_MIX')
+        AND voided_at IS NULL`,
+    { id: poId },
+  )
+  run(
+    `UPDATE mt_purchase_orders
+        SET received_pcs = 0, qc_loss_pcs = 0, returned_pcs = 0,
+            status = 'DISPATCHED', received_at = NULL, received_by_user_id = NULL,
+            received_modified_at = datetime('now'), received_modified_by = $user
+      WHERE id = $id`,
+    { id: poId, user: userId ?? null },
+  )
+}
+
 export function listPurchaseOrders(filters: StockFilters = {}): MtPurchaseOrder[] {
   const where: string[] = []
   const p: Record<string, unknown> = {}
@@ -1376,6 +1792,9 @@ export function listPurchaseOrders(filters: StockFilters = {}): MtPurchaseOrder[
   if (filters.search) { where.push(`(po.po_number LIKE $search ESCAPE '\\' OR IFNULL(pt.name,'') LIKE $search ESCAPE '\\')`); p.search = likeParam(filters.search) }
   return all<MtPurchaseOrder>(
     `SELECT po.*, b.name AS brand_name, c.container_code, pt.name AS party_name,
+            (SELECT MAX(m.movement_date) FROM stock_movements m
+              WHERE m.po_id = po.id AND m.movement_type IN ('MT_RECEIVED','MT_QC_LOSS','MT_RETURN_MIX')
+                AND m.voided_at IS NULL) AS grn_date,
             br.name AS branch_name, sl.name AS storage_name
        FROM mt_purchase_orders po
        JOIN brands b ON b.id = po.brand_id
@@ -1383,7 +1802,7 @@ export function listPurchaseOrders(filters: StockFilters = {}): MtPurchaseOrder[
        JOIN parties pt ON pt.id = po.party_id
        JOIN branches br ON br.id = po.branch_id
        JOIN storage_locations sl ON sl.id = po.storage_location_id
-      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+       WHERE po.voided_at IS NULL ${where.length ? 'AND ' + where.join(' AND ') : ''}
       ORDER BY (po.status = 'DISPATCHED') DESC, po.created_at DESC
       LIMIT 500`,
     p,
@@ -1410,7 +1829,7 @@ export function listPoLines(poId: number): PoLineRow[] {
         AND i.storage_location_id = l.storage_location_id
         AND i.count_code = l.count_code
         AND i.pack_type = l.pack_type
-      WHERE l.po_id = $po_id
+      WHERE l.po_id = $po_id AND l.superseded_at IS NULL
       ORDER BY (l.count_code = 'MIX'), l.count_code, c.container_code`,
     { po_id: poId },
   )
@@ -1422,14 +1841,24 @@ export function editDispatchedPo(
   userId: number,
   userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
 ): MutationResult {
-  if (userRole !== 'ADMIN') throw new LedgerError('Only admins can edit purchase orders.')
+  const currentPo = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+  if (!currentPo) throw new LedgerError(`PO #${poId} not found`)
+  if (currentPo.voided_at) throw new LedgerError('Cannot edit a voided purchase order.')
+  assertCorrectionPermission(currentPo.created_at, currentPo.created_by_user_id, userId, userRole, 'edit')
+  if (currentPo.status === 'RECEIVED' && userRole !== 'ADMIN') {
+    throw new LedgerError('Only admins can edit a PO after its GRN has been reconciled.')
+  }
   const backup = createBackupSafe('before-po-edit')
   return transact(() => {
-    const po = get<MtPurchaseOrder>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
     if (!po) throw new LedgerError(`PO #${poId} not found`)
-    if (po.status !== 'DISPATCHED') {
-      throw new LedgerError('Only POs awaiting GRN reconciliation can be edited.')
+    if (po.voided_at) throw new LedgerError('Cannot edit a voided purchase order.')
+    assertCorrectionPermission(po.created_at, po.created_by_user_id, userId, userRole, 'edit')
+    if (po.status === 'RECEIVED' && userRole !== 'ADMIN') {
+      throw new LedgerError('Only admins can edit a PO after its GRN has been reconciled.')
     }
+    const before = getPurchaseOrderSnapshot(poId)
+    if (po.status === 'RECEIVED') reversePoReceipt(poId, userId)
     const party = get<{ channel: string }>(`SELECT channel FROM parties WHERE id = $id`, { id: input.party_id })
     if (!party || party.channel !== 'MT') throw new LedgerError('Select a valid Modern Trade party.')
     const poNumber = input.po_number.trim()
@@ -1481,7 +1910,11 @@ export function editDispatchedPo(
       dispatchLines.push({ src, qty })
     }
 
-    run(`DELETE FROM mt_po_lines WHERE po_id = $id`, { id: poId })
+    run(
+      `UPDATE mt_po_lines SET superseded_at = datetime('now')
+        WHERE po_id = $id AND superseded_at IS NULL`,
+      { id: poId },
+    )
     const totalPcs = dispatchLines.reduce((total, line) => total + line.qty, 0)
     const head = dispatchLines[0].src
     for (const { src, qty } of dispatchLines) {
@@ -1534,7 +1967,8 @@ export function editDispatchedPo(
       `UPDATE mt_purchase_orders
           SET po_number = $number, invoice_number = $invoice, party_id = $party,
               container_id = $container, brand_id = $brand, branch_id = $branch,
-              storage_location_id = $storage, count_code = $count, dispatched_pcs = $total
+              storage_location_id = $storage, count_code = $count, dispatched_pcs = $total,
+              last_modified_at = datetime('now'), last_modified_by = $user
         WHERE id = $id`,
       {
         id: poId,
@@ -1547,22 +1981,171 @@ export function editDispatchedPo(
         storage: head.storage_location_id,
         count: head.count_code,
         total: totalPcs,
+        user: userId,
       },
     )
     run(`UPDATE parties SET last_branch_id = $branch WHERE id = $party`, {
       branch: head.branch_id,
       party: input.party_id,
     })
+    auditCorrection('MT_PO', poId, 'CORRECTED', userId, before, getPurchaseOrderSnapshot(poId))
     return { ok: true, backup: backup.name, moved_lines: dispatchLines.length }
+  })
+}
+
+export function editPoReceipt(
+  poId: number,
+  input: Omit<PoReceiptInput, 'po_id'>,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  const currentPo = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+  if (!currentPo) throw new LedgerError(`PO #${poId} not found`)
+  if (currentPo.voided_at) throw new LedgerError('Cannot edit a GRN on a voided purchase order.')
+  if (currentPo.status !== 'RECEIVED' || !currentPo.received_at) {
+    throw new LedgerError('This PO has no reconciled GRN to correct.')
+  }
+  assertCorrectionPermission(
+    currentPo.received_at,
+    currentPo.received_by_user_id,
+    userId,
+    userRole,
+    'edit',
+  )
+  const backup = createBackupSafe('before-grn-correction')
+  return transact(() => {
+    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    if (!po) throw new LedgerError(`PO #${poId} not found`)
+    if (po.voided_at) throw new LedgerError('Cannot edit a GRN on a voided purchase order.')
+    if (po.status !== 'RECEIVED' || !po.received_at) throw new LedgerError('This PO has no reconciled GRN to correct.')
+    assertCorrectionPermission(
+      po.received_at,
+      po.received_by_user_id,
+      userId,
+      userRole,
+      'edit',
+    )
+    const before = getPurchaseOrderSnapshot(poId)
+    const received = roundPcs(input.received_pcs)
+    const qc = roundPcs(input.qc_loss_pcs)
+    const returned = roundPcs(input.returned_pcs)
+    if ([received, qc, returned].some((n) => n < 0)) throw new LedgerError('Receipt values cannot be negative.')
+    if (received + qc + returned !== po.dispatched_pcs) {
+      throw new LedgerError(
+        `GRN must reconcile: received (${received}) + QC loss (${qc}) + returned (${returned}) ` +
+          `must equal dispatched (${po.dispatched_pcs}) pcs.`,
+      )
+    }
+
+    reversePoReceipt(poId, userId)
+    if (received > 0) {
+      insertMovement({
+        movement_type: 'MT_RECEIVED',
+        brand_id: po.brand_id,
+        container_id: po.container_id,
+        party_id: po.party_id,
+        po_id: po.id,
+        count_code: po.count_code,
+        pack_type: 'LOOSE_KG',
+        pack_qty: received,
+        delta_pcs: 0,
+        movement_date: input.movement_date,
+        created_by_user_id: userId,
+        invoice_number: input.invoice_number ?? null,
+      })
+    }
+    if (qc > 0) {
+      insertMovement({
+        movement_type: 'MT_QC_LOSS',
+        brand_id: po.brand_id,
+        container_id: po.container_id,
+        party_id: po.party_id,
+        po_id: po.id,
+        count_code: po.count_code,
+        pack_type: 'LOOSE_KG',
+        pack_qty: qc,
+        delta_pcs: 0,
+        reason: 'QC',
+        movement_date: input.movement_date,
+        created_by_user_id: userId,
+      })
+    }
+    if (returned > 0) {
+      applyDelta(
+        {
+          brand_id: po.brand_id,
+          container_id: po.container_id,
+          branch_id: po.branch_id,
+          storage_location_id: po.storage_location_id,
+          count_code: MIX,
+          pack_type: 'REPACK_MIX',
+        },
+        returned,
+      )
+      insertMovement({
+        movement_type: 'MT_RETURN_MIX',
+        brand_id: po.brand_id,
+        container_id: po.container_id,
+        to_branch_id: po.branch_id,
+        to_storage_id: po.storage_location_id,
+        party_id: po.party_id,
+        po_id: po.id,
+        count_code: MIX,
+        pack_type: 'REPACK_MIX',
+        pack_qty: returned,
+        delta_pcs: returned,
+        movement_date: input.movement_date,
+        created_by_user_id: userId,
+      })
+    }
+    const invoice = input.invoice_number === undefined
+      ? po.invoice_number
+      : ((input.invoice_number ?? '').trim() || null)
+    run(
+      `UPDATE mt_purchase_orders
+          SET received_pcs = $received, qc_loss_pcs = $qc, returned_pcs = $returned,
+              invoice_number = $invoice, status = 'RECEIVED', received_at = $received_at,
+              received_by_user_id = $received_by, received_modified_at = datetime('now'),
+              received_modified_by = $user
+        WHERE id = $id`,
+      {
+        id: poId, received, qc, returned, invoice, user: userId,
+        received_at: po.received_at, received_by: po.received_by_user_id,
+      },
+    )
+    auditCorrection('MT_GRN', poId, 'CORRECTED', userId, before, getPurchaseOrderSnapshot(poId))
+    return { ok: true, backup: backup.name }
+  })
+}
+
+export function deletePoReceipt(
+  poId: number,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  if (userRole !== 'ADMIN') throw new LedgerError('Only admins can delete a GRN.')
+  const backup = createBackupSafe('before-grn-void')
+  return transact(() => {
+    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    if (!po) throw new LedgerError(`PO #${poId} not found`)
+    if (po.voided_at) throw new LedgerError('Cannot delete a GRN on a voided purchase order.')
+    if (po.status !== 'RECEIVED' || !po.received_at) throw new LedgerError('This PO has no reconciled GRN to delete.')
+    assertCorrectionPermission(po.received_at, po.received_by_user_id, userId, userRole, 'void')
+    const before = getPurchaseOrderSnapshot(poId)
+    reversePoReceipt(poId, userId)
+    auditCorrection('MT_GRN', poId, 'VOIDED', userId, before, getPurchaseOrderSnapshot(poId))
+    return { ok: true, backup: backup.name }
   })
 }
 
 export function deleteDispatchedPo(poId: number, userId?: number): MutationResult & { restoredLines: PoLineRow[] } {
   const backup = createBackupSafe('before-po-delete')
   return transact(() => {
-    const po = get<MtPurchaseOrder>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
     if (!po) throw new LedgerError(`PO #${poId} not found`)
-    if (po.status !== 'DISPATCHED') throw new LedgerError('Only DISPATCHED POs can be deleted. Reconciled POs cannot be removed.')
+    if (po.voided_at) throw new LedgerError('Purchase order already voided.')
+    const before = getPurchaseOrderSnapshot(poId)
+    if (po.status === 'RECEIVED') reversePoReceipt(poId, userId)
 
     const lines = listPoLines(poId)
     for (const line of lines) {
@@ -1590,11 +2173,16 @@ export function deleteDispatchedPo(poId: number, userId?: number): MutationResul
         reason: `PO ${po.po_number} deleted — dispatch reversed and stock restored`,
         movement_date: new Date().toISOString().slice(0, 10),
         created_by_user_id: userId ?? null,
+        po_id: po.id,
       })
     }
-    run(`DELETE FROM mt_po_lines WHERE po_id = $id`, { id: poId })
-    run(`UPDATE stock_movements SET po_id = NULL WHERE po_id = $id`, { id: poId })
-    run(`DELETE FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    run(
+      `UPDATE mt_purchase_orders
+          SET voided_at = datetime('now'), last_modified_at = datetime('now'), last_modified_by = $user
+        WHERE id = $id`,
+      { id: poId, user: userId ?? null },
+    )
+    auditCorrection('MT_PO', poId, 'VOIDED', userId, before, getPurchaseOrderSnapshot(poId))
     return { ok: true, backup: backup.name, restoredLines: lines }
   })
 }

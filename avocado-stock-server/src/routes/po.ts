@@ -6,7 +6,8 @@ import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate, adminOnly, operatorOrAdmin } from '../middleware/auth.js';
 import {
-  dispatchAgainstPo, editDispatchedPo, recordPoReceipt, listPurchaseOrders, listPoLines, deleteDispatchedPo,
+  dispatchAgainstPo, editDispatchedPo, recordPoReceipt, editPoReceipt, deletePoReceipt,
+  listPurchaseOrders, listPoLines, deleteDispatchedPo,
 } from '../services/ledger.js';
 import type { PoDispatchInput, PoReceiptInput, StockFilters, PoDispatchLineInput } from '../types/inventory.js';
 
@@ -33,6 +34,7 @@ const poReceiptSchema = z.object({
   movement_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   invoice_number: z.string().nullable().optional(),
 });
+const poReceiptCorrectionSchema = poReceiptSchema.omit({ po_id: true });
 
 const poEditSchema = z.object({
   po_number: z.string().min(1).max(100),
@@ -122,8 +124,26 @@ export async function poRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: lines });
   });
 
-  // PATCH /api/po/:id — admin edits a dispatched PO before GRN reconciliation
-  app.patch('/api/po/:id', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
+  // Correct a reconciled GRN; operators may correct only their own recent receipt.
+  app.patch('/api/po/:id/receipt', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+    const poId = Number((req.params as any).id);
+    const input = poReceiptCorrectionSchema.parse(req.body);
+    const authReq = req as any;
+    const result = editPoReceipt(poId, input, authReq.user.id, authReq.user.role);
+    if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
+    return reply.send({ ok: true, data: result });
+  });
+
+  app.delete('/api/po/:id/receipt', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
+    const poId = Number((req.params as any).id);
+    const authReq = req as any;
+    const result = deletePoReceipt(poId, authReq.user.id, authReq.user.role);
+    if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
+    return reply.send({ ok: true, data: result });
+  });
+
+  // PATCH /api/po/:id — owner/admin edit within the window; admins may also correct a reconciled PO
+  app.patch('/api/po/:id', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
     const poId = Number((req.params as any).id);
     const input = poEditSchema.parse(req.body);
     const authReq = req as any;
@@ -132,7 +152,7 @@ export async function poRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: result });
   });
 
-  // DELETE /api/po/:id — admins may delete only before GRN reconciliation
+  // DELETE /api/po/:id — admin void; reconciled GRNs reverse only when ledger-safe
   app.delete('/api/po/:id', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
     const poId = Number((req.params as any).id);
     const authReq = req as any;

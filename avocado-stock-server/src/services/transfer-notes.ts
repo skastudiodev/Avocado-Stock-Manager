@@ -370,6 +370,7 @@ export function confirmTransferNote(
           SET status = $status,
               received_by_name = $rbn,
               received_at = datetime('now'),
+              received_movement_date = $rmd,
               received_notes = $rnotes,
               all_ok = $all_ok,
               completed_at = CASE WHEN $status = 'COMPLETED' THEN datetime('now') ELSE completed_at END,
@@ -378,6 +379,7 @@ export function confirmTransferNote(
       {
         status,
         rbn: input.received_by_name.trim(),
+        rmd: input.movement_date,
         rnotes: input.received_notes ?? null,
         all_ok: allOkTick && holdTotal === 0 ? 1 : 0,
         uid: userId ?? null,
@@ -399,6 +401,7 @@ export function completeTransferNote(
   userId?: number,
   role?: string,
   receivedBy?: string,
+  receivedMovementDate?: string,
 ): CompleteTransferNoteResult {
   const note = get<TransferNote>(`SELECT * FROM transfer_notes WHERE id = $id`, { id: note_id });
   if (!note) return { ok: false, error: `Transfer note #${note_id} not found` };
@@ -437,7 +440,7 @@ export function completeTransferNote(
     {
       note_id,
       received_by_name: (receivedBy ?? note.received_by_name ?? '').trim() || 'Received in full',
-      movement_date: note.movement_date,
+      movement_date: receivedMovementDate ?? note.movement_date,
       all_ok: true,
       lines: lines.map((l) => ({ inventory_id: l.inventory_id, received_pcs: l.sent_pcs })),
     },

@@ -136,6 +136,12 @@ class HttpClient {
 
   // ---- Import ----
   import = (input: any) => this.request<{ ok: true; data: any }>('/api/import', { method: 'POST', body: JSON.stringify(input) });
+  importReceipts = {
+    list: () => this.request<{ ok: true; data: any[] }>('/api/import/receipts'),
+    detail: (id: string) => this.request<{ ok: true; data: any }>(`/api/import/receipts/${encodeURIComponent(id)}`),
+    update: (id: string, input: any) => this.request<{ ok: true; data: any }>(`/api/import/receipts/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) }),
+    delete: (id: string) => this.request<{ ok: true; data: any }>(`/api/import/receipts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  };
 
   // ---- Transfer ----
   transfer = {
@@ -145,7 +151,7 @@ class HttpClient {
     // Transfer notes
     createNote: (input: any) => this.request<{ ok: true; data: any }>('/api/transfer/note', { method: 'POST', body: JSON.stringify(input) }),
     confirmNote: (input: any) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${input.note_id}/confirm`, { method: 'POST', body: JSON.stringify(input) }),
-    completeNote: (note_id: number, received_by_name?: string | null) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}/complete`, { method: 'POST', body: JSON.stringify({ received_by_name: received_by_name ?? null }) }),
+    completeNote: (note_id: number, received_by_name?: string | null, movement_date?: string) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}/complete`, { method: 'POST', body: JSON.stringify({ received_by_name: received_by_name ?? null, movement_date }) }),
     resolveHold: (note_id: number, input: any) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}/resolve-hold`, { method: 'POST', body: JSON.stringify(input) }),
     updateNote: (note_id: number, input: any) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}`, { method: 'PATCH', body: JSON.stringify(input) }),
     cancelNote: (note_id: number, reason?: string | null) => this.request<{ ok: true; data: any }>(`/api/transfer/note/${note_id}${reason ? `?reason=${encodeURIComponent(reason)}` : ''}`, { method: 'DELETE' }),
@@ -170,6 +176,8 @@ class HttpClient {
     list: (filters: any = {}) => this.request<{ ok: true; data: any[] }>('/api/po/list', { params: filters }),
     lines: (poId: number) => this.request<{ ok: true; data: any[] }>(`/api/po/${poId}/lines`),
     update: (poId: number, input: any) => this.request<{ ok: true; data: any }>(`/api/po/${poId}`, { method: 'PATCH', body: JSON.stringify(input) }),
+    updateReceipt: (poId: number, input: any) => this.request<{ ok: true; data: any }>(`/api/po/${poId}/receipt`, { method: 'PATCH', body: JSON.stringify(input) }),
+    deleteReceipt: (poId: number) => this.request<{ ok: true; data: any }>(`/api/po/${poId}/receipt`, { method: 'DELETE' }),
     delete: (poId: number) => this.request<{ ok: true; data: any }>(`/api/po/${poId}`, { method: 'DELETE' }),
   };
 
