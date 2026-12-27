@@ -78,8 +78,30 @@ export default function DashboardSummary({
 
   const brandRows: Array<Brand & { containers?: number }> = masters.brands
 
-  function doExport() {
+  async function doExport() {
     try {
+      if (filters.container_id) {
+        const container = containers.find((item) => item.id === filters.container_id)
+        if (!container) throw new Error('The selected container could not be found.')
+        const [inventoryResponse, movementResponse] = await Promise.all([
+          httpClient.stock.inventory({ container_id: container.id, include_zero: true }),
+          httpClient.movements.list({ container_id: container.id, limit: -1 }),
+        ])
+        exportWorkbook({
+          title: `container-report-${container.container_code}`,
+          containerReport: {
+            containerCode: container.container_code,
+            brandName: container.brand_name ?? '',
+            arrivalDate: container.arrival_date,
+            notes: container.notes,
+            inventory: inventoryResponse.data,
+            movements: movementResponse.data,
+          },
+        })
+        toast('success', `Full container report for "${container.container_code}" written to your Downloads folder.`)
+        return
+      }
+
       exportWorkbook({
         title: view === 'movements' ? 'stock-movements' : view === 'pos' ? 'mt-pos' : 'stock-summary',
         inventory: view === 'stock' ? stock ?? [] : undefined,
@@ -103,7 +125,9 @@ export default function DashboardSummary({
           <p className="text-xs text-slate-500">Multi-facet filter + live stock view</p>
         </div>
         <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={doExport}>⬇ Export .xlsx</Button>
+          <Button variant="secondary" onClick={doExport}>
+            ⬇ {filters.container_id ? 'Export container report' : 'Export .xlsx'}
+          </Button>
           <Button variant="ghost" size="sm" onClick={() => onNavigate?.('import')} disabled={!onNavigate}>🚢 New Import</Button>
           <Button variant="ghost" size="sm" onClick={() => onNavigate?.('sales')} disabled={!onNavigate}>💵 New Sale</Button>
           <Button variant="ghost" size="sm" onClick={() => onNavigate?.('transfer')} disabled={!onNavigate}>🔄 New Transfer</Button>
@@ -221,7 +245,7 @@ export default function DashboardSummary({
       {/* Totals */}
       {t && (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
-          <StatCard label="Total stock" value={`${fmtPcs(t.stock_pcs)}`} sub={`${fmtDec(piecesTo4kgBoxes(t.stock_pcs, '20'))} boxes · ${fmtDec(piecesTo10kgCrates(t.stock_pcs, '20'))} crates`} />
+          <StatCard label="Total stock" value={`${fmtPcs(t.stock_pcs)} pcs`} sub="pieces" />
           <StatCard label="MIX stock" value={`${fmtPcs(t.mix_stock_pcs)}`} sub="unlabelled MT returns" tone={t.mix_stock_pcs > 0 ? 'warn' : 'default'} />
           <StatCard label="Received (all imports)" value={fmtPcs(t.total_received_pcs)} />
           <StatCard label="Sold" value={fmtPcs(t.total_sold_pcs)} tone="good" />
@@ -282,8 +306,12 @@ export default function DashboardSummary({
                   <td className="px-3 py-2">{r.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : r.count_code}</td>
                   <td className="px-3 py-2 text-xs">{r.pack_type}</td>
                   <td className="px-3 py-2 font-semibold">{fmtPcs(r.qty_pcs)}</td>
-                  <td className="px-3 py-2 text-slate-500">{fmtDec(piecesTo4kgBoxes(r.qty_pcs, r.count_code))}</td>
-                  <td className="px-3 py-2 text-slate-500">{fmtDec(piecesTo10kgCrates(r.qty_pcs, r.count_code))}</td>
+                  <td className="px-3 py-2 text-slate-500">
+                    {r.pack_type === 'BOX_4KG' ? fmtDec(piecesTo4kgBoxes(r.qty_pcs, r.count_code)) : '—'}
+                  </td>
+                  <td className="px-3 py-2 text-slate-500">
+                    {r.pack_type === 'CRATE_10KG' ? fmtDec(piecesTo10kgCrates(r.qty_pcs, r.count_code)) : '—'}
+                  </td>
                 </tr>
               ))}
             </Table>
@@ -350,13 +378,11 @@ export default function DashboardSummary({
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           <Card title="Stock by branch">
             {dash.by_branch.length ? (
-              <Table headers={['Branch', 'pcs', '≈ 4kg boxes', '≈ 10kg crates']}>
+              <Table headers={['Branch', 'Stock (pcs)']}>
                 {dash.by_branch.map((b) => (
                   <tr key={b.branch}>
                     <td className="px-3 py-2 font-semibold">{b.branch}</td>
                     <td className="px-3 py-2">{fmtPcs(b.stock_pcs)}</td>
-                    <td className="px-3 py-2 text-slate-500">{fmtDec(b.boxes_4kg_est)}</td>
-                    <td className="px-3 py-2 text-slate-500">{fmtDec(b.crates_10kg_est)}</td>
                   </tr>
                 ))}
               </Table>

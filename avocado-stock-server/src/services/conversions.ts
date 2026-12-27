@@ -72,6 +72,24 @@ export function piecesTo10kgCrates(
   return c > 0 ? pcs / (c * CRATE_RATIO) : 0
 }
 
+/** Return the quantity in the unit that was used when this stock was imported. */
+export function piecesToBaseUnit(
+  pcs: number,
+  count: string | number | null | undefined,
+  packType: PackType,
+): number {
+  if (packType === 'BOX_4KG') return piecesTo4kgBoxes(pcs, count)
+  if (packType === 'CRATE_10KG') return piecesTo10kgCrates(pcs, count)
+  return pcs
+}
+
+/** Label the base unit for an imported stock lot. Loose/MIX stock remains in pcs. */
+export function baseUnitLabel(packType: PackType): string {
+  if (packType === 'BOX_4KG') return '4kg boxes'
+  if (packType === 'CRATE_10KG') return '10kg crates'
+  return 'pcs'
+}
+
 /**
  * Given pieces + count, find an exact box/crate breakdown when one exists
  * (greedy: crates first, then boxes). Returns null if no exact combination.
@@ -123,7 +141,18 @@ export function fmtDec(n: number, digits = 1): string {
 export function altUnitsSummary(
   pcs: number,
   count: string | number | null | undefined,
+  packType?: PackType,
 ): string {
+  if (packType) {
+    const suffix = isMix(count) ? ' (est.)' : ''
+    if (packType === 'BOX_4KG') {
+      return `${fmtPcs(pcs)} pcs · ${fmtDec(piecesTo4kgBoxes(pcs, count))} boxes${suffix}`
+    }
+    if (packType === 'CRATE_10KG') {
+      return `${fmtPcs(pcs)} pcs · ${fmtDec(piecesTo10kgCrates(pcs, count))} crates${suffix}`
+    }
+    return `${fmtPcs(pcs)} pcs${suffix}`
+  }
   const boxes = piecesTo4kgBoxes(pcs, count)
   const crates = piecesTo10kgCrates(pcs, count)
   const suffix = isMix(count) ? ' (est.)' : ''

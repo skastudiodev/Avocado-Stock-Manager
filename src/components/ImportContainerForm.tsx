@@ -352,7 +352,11 @@ export default function ImportContainerForm({
                 </div>
                 <div className="col-span-2 font-semibold text-avocado-800">{fmtPcs(pcs)} pcs</div>
                 <div className="col-span-2 text-xs text-slate-500">
-                  {fmtDec(piecesTo4kgBoxes(pcs, l.count_code))} bx · {fmtDec(piecesTo10kgCrates(pcs, l.count_code))} cr
+                  {l.pack_type === 'BOX_4KG'
+                    ? `${fmtDec(piecesTo4kgBoxes(pcs, l.count_code))} boxes`
+                    : l.pack_type === 'CRATE_10KG'
+                      ? `${fmtDec(piecesTo10kgCrates(pcs, l.count_code))} crates`
+                      : `${fmtPcs(pcs)} pcs`}
                   {l.pack_type === 'LOOSE_KG' && (
                     <input
                       className="mt-1 w-24 rounded border border-slate-300 px-1.5 py-0.5 text-xs"

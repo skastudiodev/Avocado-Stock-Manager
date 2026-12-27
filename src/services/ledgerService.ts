@@ -77,7 +77,13 @@ export function linePieces(packType: PackType, packQty: number, countCode: strin
   return Math.round(toPieces(packType, packQty, countCode))
 }
 
-/** Compact balance summary like "1,200 pcs · 60 bx · 24 cr". */
-export function balanceSummary(pcs: number, countCode: string): string {
-  return `${fmtPcs(pcs)} pcs · ${fmtDec(piecesTo4kgBoxes(pcs, countCode))} bx · ${fmtDec(piecesTo10kgCrates(pcs, countCode))} cr`
+/** Compact balance summary using the imported pack type as the base unit. */
+export function balanceSummary(pcs: number, countCode: string, packType?: PackType): string {
+  if (packType === 'BOX_4KG') {
+    return `${fmtPcs(pcs)} pcs · ${fmtDec(piecesTo4kgBoxes(pcs, countCode))} bx`
+  }
+  if (packType === 'CRATE_10KG') {
+    return `${fmtPcs(pcs)} pcs · ${fmtDec(piecesTo10kgCrates(pcs, countCode))} cr`
+  }
+  return fmtPcs(pcs) + ' pcs'
 }

@@ -13,7 +13,7 @@ import {
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
-import { fmtPcs, fmtDec, parseCount, piecesTo4kgBoxes } from '../services/conversions'
+import { fmtPcs } from '../services/conversions'
 import type { InventoryRow, MtPurchaseOrder, PoLineRow } from '../types/inventory'
 import { useAuth } from '../services/authStore'
 
@@ -44,8 +44,7 @@ export default function ModernTradeGrnForm({
   const [branchId, setBranchId] = useState<number | ''>('')
   const [storageId, setStorageId] = useState<number | ''>('')
   const [dispatchDate, setDispatchDate] = useState(today())
-  // Multi-lot selection: inventoryId -> qty string ('' = full balance).
-  // Numeric counts are entered in 4 kg boxes; MIX is entered in pcs.
+  // Multi-lot selection: inventoryId -> qty string in pcs ('' = full balance).
   const [selected, setSelected] = useState<Map<number, string>>(new Map())
   const [editingPo, setEditingPo] = useState<MtPurchaseOrder | null>(null)
   const [editPoNumber, setEditPoNumber] = useState('')
@@ -174,10 +173,6 @@ export default function ModernTradeGrnForm({
     })
   }
 
-  // Unit per lot: ALWAYS pcs for Modern Trade (no box/crate conversion).
-  const lotUnit = (r: InventoryRow): { label: string; per: number } => {
-    return { label: 'pcs', per: 1 }
-  }
   const lotMax = (r: InventoryRow) => r.qty_pcs
 
   const entries = useMemo(() => {
@@ -185,8 +180,7 @@ export default function ModernTradeGrnForm({
     for (const [id, qtyStr] of selected) {
       const row = lots.find((r) => r.id === id)
       if (!row) continue
-      const per = lotUnit(row).per
-      const pcs = qtyStr === '' ? row.qty_pcs : Math.round((parseInt(qtyStr, 10) || 0) * per)
+      const pcs = qtyStr === '' ? row.qty_pcs : Math.round(parseInt(qtyStr, 10) || 0)
       out.push({ row, pcs, valid: pcs > 0 && pcs <= row.qty_pcs })
     }
     return out
@@ -440,11 +434,10 @@ export default function ModernTradeGrnForm({
 
         <div className="mt-3">
           {lots.length ? (
-            <Table headers={['', 'Brand', 'Container', 'Count', 'Branch / Storage', 'Available', 'Dispatch qty']}>
+            <Table headers={['', 'Brand', 'Container', 'Count', 'Branch / Storage', 'Available (pcs)', 'Dispatch qty (pcs)']}>
               {lots.map((r) => {
                 const on = selected.has(r.id)
                 const qtyVal = selected.get(r.id) ?? ''
-                const unit = lotUnit(r)
                 return (
                   <tr key={r.id} className={on ? 'bg-avocado-50' : 'hover:bg-slate-50'}>
                     <td className="px-3 py-2">
@@ -461,9 +454,7 @@ export default function ModernTradeGrnForm({
                       {r.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : r.count_code}
                     </td>
                     <td className="px-3 py-2 text-xs">{r.branch_code} · {r.storage_name}</td>
-                    <td className="px-3 py-2 text-xs text-slate-600">
-                      {fmtPcs(r.qty_pcs)} pcs · {fmtDec(piecesTo4kgBoxes(r.qty_pcs, r.count_code))} bx
-                    </td>
+                    <td className="px-3 py-2 text-xs text-slate-600">{fmtPcs(r.qty_pcs)} pcs</td>
                     <td className="px-3 py-2">
                       <div className="flex items-center gap-1.5">
                         <Input

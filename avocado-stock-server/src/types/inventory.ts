@@ -166,7 +166,12 @@ export interface StockMovement {
   party_name?: string
   from_branch_name?: string
   to_branch_name?: string
+  from_storage_name?: string
+  to_storage_name?: string
+  po_number?: string
   created_by_username?: string
+  txn_group?: string | null
+  voided_at?: string | null
 }
 
 // ---------------------------------------------------------------------------
@@ -597,7 +602,7 @@ export interface DashboardData {
     open_pos: number
     mix_stock_pcs: number
   }
-  by_branch: Array<{ branch: string; stock_pcs: number; boxes_4kg_est: number; crates_10kg_est: number }>
+  by_branch: Array<{ branch: string; stock_pcs: number }>
   by_brand: Array<{
     brand: string
     containers: number

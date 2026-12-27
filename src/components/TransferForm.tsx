@@ -578,7 +578,9 @@ export default function TransferForm({
                     </td>
                     <td className="px-3 py-2 text-xs">{r.branch_code} · {r.storage_name}</td>
                     <td className="px-3 py-2 text-xs text-slate-600">
-                      {fmtPcs(r.qty_pcs)} pcs · {fmtDec(piecesTo4kgBoxes(r.qty_pcs, r.count_code))} bx · {fmtDec(piecesTo10kgCrates(r.qty_pcs, r.count_code))} cr
+                      {fmtPcs(r.qty_pcs)} pcs
+                      {r.pack_type === 'BOX_4KG' && ` · ${fmtDec(piecesTo4kgBoxes(r.qty_pcs, r.count_code))} bx`}
+                      {r.pack_type === 'CRATE_10KG' && ` · ${fmtDec(piecesTo10kgCrates(r.qty_pcs, r.count_code))} cr`}
                     </td>
                     <td className="px-3 py-2">
                       <div className="flex items-center gap-1.5">

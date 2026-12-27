@@ -136,6 +136,13 @@ export interface StockMovement {
   party_name?: string
   from_branch_name?: string
   to_branch_name?: string
+  from_storage_name?: string
+  to_storage_name?: string
+  po_number?: string
+  created_by_username?: string
+  invoice_number?: string | null
+  txn_group?: string | null
+  voided_at?: string | null
 }
 
 // ---------------------------------------------------------------------------

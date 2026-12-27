@@ -1220,13 +1220,17 @@ export function containerStockLines(
 const MOV_SELECT = `
   SELECT m.*, b.name AS brand_name, c.container_code, p.name AS party_name,
          fb.name AS from_branch_name, tb.name AS to_branch_name,
-         u.username AS created_by_username
+         fs.name AS from_storage_name, ts.name AS to_storage_name,
+         po.po_number, u.username AS created_by_username
     FROM stock_movements m
     JOIN brands b ON b.id = m.brand_id
     JOIN containers c ON c.id = m.container_id
     LEFT JOIN parties p ON p.id = m.party_id
     LEFT JOIN branches fb ON fb.id = m.from_branch_id
     LEFT JOIN branches tb ON tb.id = m.to_branch_id
+    LEFT JOIN storage_locations fs ON fs.id = m.from_storage_id
+    LEFT JOIN storage_locations ts ON ts.id = m.to_storage_id
+    LEFT JOIN mt_purchase_orders po ON po.id = m.po_id
     LEFT JOIN users u ON u.id = m.created_by_user_id`
 
 export function listMovements(filters: StockFilters = {}, limit = 1000): StockMovement[] {
@@ -1273,7 +1277,7 @@ export interface DashboardData {
     open_pos: number
     mix_stock_pcs: number
   }
-  by_branch: Array<{ branch: string; stock_pcs: number; boxes_4kg_est: number; crates_10kg_est: number }>
+  by_branch: Array<{ branch: string; stock_pcs: number }>
   by_brand: Array<{
     brand: string
     containers: number
@@ -1318,9 +1322,7 @@ export function dashboard(filters: StockFilters = {}): DashboardData {
 
   const by_branch = all<DashboardData['by_branch'][number]>(
     `SELECT br.name || ' (' || br.code || ')' AS branch,
-            SUM(i.qty_pcs) AS stock_pcs,
-            SUM(i.qty_pcs) / 17.0 AS boxes_4kg_est,
-            SUM(i.qty_pcs) / 42.5 AS crates_10kg_est
+            SUM(i.qty_pcs) AS stock_pcs
        FROM inventory i
        JOIN branches br ON br.id = i.branch_id
        JOIN containers c ON c.id = i.container_id

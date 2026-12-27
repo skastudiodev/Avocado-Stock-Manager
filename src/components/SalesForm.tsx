@@ -18,7 +18,7 @@ import {
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
 import { fmtPcs, parseCount, toPieces, piecesTo4kgBoxes } from '../services/conversions'
-import type { InventoryRow, SaleLineInput, Channel } from '../types/inventory'
+import type { InventoryRow, SaleLineInput } from '../types/inventory'
 
 type PackQtyInput = { boxes: string; crates: string; pcs: string }
 type SaleEditDetail = {
@@ -121,16 +121,19 @@ export default function SalesForm({
   // GT parties only
   const gtParties = masters.parties.filter((p) => p.channel === 'GT' || p.channel === 'TWO_NO')
 
-  // Current party channel
-  const partyChannel = gtParties.find((p) => p.id === partyId)?.channel as Channel | undefined
-
-  // Unit per lot: for numeric counts, GT enters boxes/crates; MIX or TWO_NO enters pcs
+  // Unit per lot: the imported pack type is the base unit.
+  // Pcs is always the alternate unit; a box lot never exposes/crates.
   const lotUnit = (r: InventoryRow) => {
     const c = parseCount(r.count_code)
-    const isGT = partyChannel === 'GT'
     const isMix = r.count_code === 'MIX'
-    if (!c || isMix) return { boxes: false, crates: false, pcs: true, per: 1 }
-    return { boxes: isGT, crates: isGT, pcs: !isGT, per: c }
+    if (!c || isMix || r.pack_type === 'LOOSE_KG' || r.pack_type === 'REPACK_MIX') {
+      return { boxes: false, crates: false, pcs: true, per: 1 }
+    }
+    return r.pack_type === 'CRATE_10KG'
+      ? { boxes: false, crates: true, pcs: true, per: c * 2.5 }
+      : r.pack_type === 'BOX_4KG'
+        ? { boxes: true, crates: false, pcs: true, per: c }
+        : { boxes: false, crates: false, pcs: true, per: 1 }
   }
 
   const lotMaxPcs = (r: InventoryRow) => r.qty_pcs
@@ -144,9 +147,11 @@ export default function SalesForm({
       const boxes = parseInt(inputs.boxes, 10) || 0
       const crates = parseInt(inputs.crates, 10) || 0
       const pcs = parseInt(inputs.pcs, 10) || 0
-      const totalPcs = unit.boxes || unit.crates
-        ? toPieces('BOX_4KG', boxes, row.count_code) + toPieces('CRATE_10KG', crates, row.count_code) + pcs
-        : pcs
+      const totalPcs = unit.boxes
+        ? toPieces('BOX_4KG', boxes, row.count_code) + pcs
+        : unit.crates
+          ? toPieces('CRATE_10KG', crates, row.count_code) + pcs
+          : pcs
       out.push({
         row,
         pcs: Math.round(totalPcs),
@@ -155,7 +160,7 @@ export default function SalesForm({
       })
     }
     return out
-  }, [lotQtys, lots, partyChannel])
+  }, [lotQtys, lots])
 
   const totalPcs = entries.reduce((s, e) => s + (e.pcs > 0 ? e.pcs : 0), 0)
   const anyInvalid = entries.some((e) => !e.valid)

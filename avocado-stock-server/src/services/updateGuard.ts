@@ -181,7 +181,7 @@ async function fetchRemoteRelease(): Promise<RemoteRelease> {
 
 // ---------------------------------------------------------------------------
 // Release tags may add a build identifier to the same app version, e.g.
-// 1.2.0-00628d30. GitHub's latest-release endpoint establishes which build is
+// 1.2.1-00628d30. GitHub's latest-release endpoint establishes which build is
 // newer, so a different suffix on the same numeric version is an update.
 // ---------------------------------------------------------------------------
 export function isNewerReleaseAvailable(current: string, latest: string): boolean {

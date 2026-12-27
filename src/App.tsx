@@ -11,6 +11,7 @@ import { LoginScreen } from './components/LoginScreen'
 import { FirstRunWizard } from './components/FirstRunWizard'
 import { getSavedServerUrl } from './services/serverDiscovery'
 import DashboardSummary from './components/DashboardSummary'
+import BranchStockReport from './components/BranchStockReport'
 import ImportContainerForm from './components/ImportContainerForm'
 import TransferForm from './components/TransferForm'
 import ModernTradeGrnForm from './components/ModernTradeGrnForm'
@@ -23,6 +24,7 @@ import { version as APP_VERSION } from '../package.json'
 
 type Tab =
   | 'dashboard'
+  | 'branch-stock'
   | 'import'
   | 'transfer'
   | 'po'
@@ -33,6 +35,7 @@ type Tab =
 
 const ALL_TABS: Array<{ id: Tab; label: string; icon: string; roles: UserRole[] }> = [
   { id: 'dashboard', label: 'Dashboard & Stock', icon: '📊', roles: ['ADMIN', 'OPERATOR', 'VIEWER'] },
+  { id: 'branch-stock', label: 'Branch Stock', icon: '🏬', roles: ['ADMIN', 'OPERATOR', 'VIEWER'] },
   { id: 'import', label: 'Container Import', icon: '🚢', roles: ['ADMIN', 'OPERATOR'] },
   { id: 'transfer', label: 'Transfers', icon: '🔄', roles: ['ADMIN', 'OPERATOR'] },
   { id: 'po', label: 'Modern Trade PO / GRN', icon: '🛒', roles: ['ADMIN', 'OPERATOR'] },
@@ -230,6 +233,7 @@ export default function App() {
           {/* Main content */}
           <main className="min-w-0 flex-1 overflow-y-auto bg-fluent-bg p-5">
             {tab === 'dashboard' && <DashboardSummary masters={masters} onNavigate={(t) => setTab(t)} />}
+            {tab === 'branch-stock' && <BranchStockReport masters={masters} />}
             {tab === 'import' && <ImportContainerForm masters={masters} onSaved={refreshMasters} />}
             {tab === 'transfer' && <TransferForm masters={masters} onSaved={refreshMasters} />}
             {tab === 'po' && <ModernTradeGrnForm masters={masters} onSaved={refreshMasters} />}
