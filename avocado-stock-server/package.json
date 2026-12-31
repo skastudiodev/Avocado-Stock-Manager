@@ -1,7 +1,7 @@
 {
   "name": "avocado-stock-server",
   "productName": "Avocado Stock Server",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "publisher": "skastudiodev",
   "description": "Avocado Stock Manager application server: Fastify API + SQLite, runnable as a script, a supervised gateway with a system-tray icon, or a Windows service.",
   "author": "skastudiodev",
