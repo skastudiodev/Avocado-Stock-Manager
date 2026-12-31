@@ -39,6 +39,9 @@ const editSaleSchema = z.object({
   movement_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   invoice_number: z.string().nullable().optional(),
   notes: z.string().nullable().optional(),
+  /** Optimistic-concurrency token from GET /api/sales/:id. Optional so older
+   *  clients keep working; when present a stale edit is rejected with 409. */
+  rev: z.number().int().nonnegative().nullable().optional(),
 });
 
 export async function saleRoutes(app: FastifyInstance) {
@@ -143,6 +146,7 @@ export async function saleRoutes(app: FastifyInstance) {
     const input = editSaleSchema.parse(req.body);
     const authReq = req as any;
 
+    // A StaleEditError thrown here is answered 409 by the central error handler.
     const result = editSale(
       txnGroup,
       input.lines,
@@ -152,20 +156,22 @@ export async function saleRoutes(app: FastifyInstance) {
       input.notes ?? null,
       authReq.user.id,
       authReq.user.role,
+      input.rev ?? null,
     );
-    if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });
   });
 
   // DELETE /api/sales/:id (void - 3-day window enforced by middleware)
+  // Pass ?rev=N to make the void fail loudly if someone else changed the record.
   app.delete('/api/sales/:id', {
     preHandler: [authenticate, operatorOrAdmin],
   }, async (req, reply) => {
     const txnGroup = (req.params as any).id;
     const authReq = req as any;
+    const q = req.query as { rev?: string };
+    const rev = q.rev !== undefined && q.rev !== '' ? Number(q.rev) : null;
 
-    const result = voidSale(txnGroup, authReq.user.id, authReq.user.role);
-    if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
+    const result = voidSale(txnGroup, authReq.user.id, authReq.user.role, rev);
     return reply.send({ ok: true, data: result });
   });
 

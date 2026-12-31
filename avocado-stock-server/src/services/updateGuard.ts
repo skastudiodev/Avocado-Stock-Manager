@@ -1,16 +1,18 @@
 // ============================================================================
-// serverVersion — the piece that lets the server "know" an update exists.
+// serverVersion — the piece that lets the server "know" an update exists, and
+// then applies it by itself.
 //
-// It does three things:
+// It does four things:
 //   1. Reads the version of the code that is ACTUALLY RUNNING on this machine
 //      (from the installed avocado-stock-server/package.json).
 //   2. Periodically fetches the latest GitHub release and locates its client
 //      and server installer assets.
 //   3. Compares the server version. If newer, it logs a WARN line, fires an OS
 //      toast, and exposes both installers on GET /api/version.
-//
-// Nothing here installs an update — the client and tray expose direct installer
-// downloads, and applying an update remains an explicit operator action.
+//   4. Hands the installer to autoUpdater.ts, which downloads it, backs up the
+//      database, runs it silently and relaunches the new server — no operator
+//      action required. Set AUTO_UPDATE=off in gateway.env to keep the old
+//      warn-only behaviour, or AUTO_UPDATE=download to stage without running.
 // ============================================================================
 
 import { dirname } from 'node:path';
@@ -18,6 +20,14 @@ import { fileURLToPath } from 'node:url';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { IS_UNKNOWN_VERSION, SERVER_VERSION } from '../version.js';
+import {
+  forceServerAutoUpdate,
+  getAutoUpdateState,
+  insideStartupGrace,
+  isAutoUpdateEnabled,
+  runServerAutoUpdate,
+} from './autoUpdater.js';
+import type { AutoUpdateState } from './autoUpdater.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -41,6 +51,8 @@ export interface VersionStatus {
   checkedAt: string | null;
   /** Last error message from the remote check, for diagnostics. */
   lastError: string | null;
+  /** What the self-updater is doing about `latest` right now. */
+  autoUpdate: AutoUpdateState;
 }
 
 // ---------------------------------------------------------------------------
@@ -220,9 +232,69 @@ const status: VersionStatus = {
   releaseUrl: null,
   checkedAt: null,
   lastError: null,
+  autoUpdate: getAutoUpdateState(),
 };
 
 let lastToastFor: string | null = null;
+
+/**
+ * How the guard shuts the server down once the installer is ready.
+ * main.ts supplies it: closing Fastify, checkpointing SQLite and clearing the
+ * single-instance lock is the API's job, not this module's.
+ */
+let performShutdown: (reason: string) => void = (reason) => {
+  console.error(
+    `[updateGuard] no shutdown handler registered - the server was NOT restarted for ${reason}. ` +
+      'Restart it manually to finish the update.',
+  );
+};
+
+/**
+ * Decide what to do with a newly published server installer and, unless the
+ * operator opted out, hand it to the self-updater.
+ */
+async function applyServerUpdate(): Promise<void> {
+  status.autoUpdate = getAutoUpdateState();
+  if (!status.updateAvailable || !status.latest) return;
+
+  if (!isAutoUpdateEnabled()) {
+    console.warn(
+      `[updateGuard] UPDATE AVAILABLE: installed v${status.current} -> published v${status.latest}. ` +
+        'AUTO_UPDATE=off, so nothing was installed: re-run the installer to update.',
+    );
+    if (lastToastFor !== status.latest) {
+      lastToastFor = status.latest;
+      void toast(
+        'Avocado Stock Server update available',
+        `Version ${status.latest} is published. Installed: ${status.current}. Auto-update is disabled, so re-run the installer to update.`,
+      );
+    }
+    return;
+  }
+
+  if (insideStartupGrace()) {
+    console.log(
+      `[updateGuard] v${status.latest} published but the server has only been up for ` +
+        `${Math.round(process.uptime())}s - deferring the self-update until the next check.`,
+    );
+    status.autoUpdate = getAutoUpdateState();
+    return;
+  }
+
+  if (lastToastFor !== status.latest) {
+    lastToastFor = status.latest;
+    void toast(
+      'Avocado Stock Server is updating itself',
+      `Installed ${status.current} -> published ${status.latest}. Downloading the update now; the server restarts on its own.`,
+    );
+  }
+
+  await runServerAutoUpdate(
+    { version: status.latest, downloadUrl: status.downloadUrl ?? '', reason: 'auto' },
+    performShutdown,
+  );
+  status.autoUpdate = getAutoUpdateState();
+}
 
 async function refresh(): Promise<VersionStatus> {
   const release = await fetchRemoteRelease();
@@ -239,29 +311,21 @@ async function refresh(): Promise<VersionStatus> {
   status.updateAvailable = serverVersion !== null && isNewerReleaseAvailable(status.current, serverVersion);
 
   if (status.updateAvailable) {
-    console.warn(
-      `[updateGuard] UPDATE AVAILABLE: installed v${status.current} -> published v${status.latest}. ` +
-        `Re-run the installer (install-windows.ps1 / install-linux.sh) to update, then the server restarts automatically.`
-    );
-    if (lastToastFor !== status.latest) {
-      lastToastFor = status.latest;
-      void toast(
-        'Avocado Stock Server update available',
-        `Version ${status.latest} is published. Installed: ${status.current}. Re-run the installer to update — the scheduled task restarts the server for you.`
-      );
-    }
+    await applyServerUpdate();
   } else if (error) {
     console.warn(`[updateGuard] remote version check failed: ${error}`);
+    status.autoUpdate = getAutoUpdateState();
   } else {
     console.log(`[updateGuard] up to date (v${status.current}).`);
+    status.autoUpdate = getAutoUpdateState();
   }
 
-  return status;
+  return { ...status, autoUpdate: getAutoUpdateState() };
 }
 
 /** Cached status without hitting the network (what /api/version returns). */
 export function getVersionStatus(): VersionStatus {
-  return { ...status };
+  return { ...status, autoUpdate: getAutoUpdateState() };
 }
 
 /** Force an immediate network check (used at boot and by ?refresh=1). */
@@ -270,17 +334,45 @@ export async function checkForServerUpdate(): Promise<VersionStatus> {
 }
 
 /**
+ * Install the published update right now, ignoring the retry cooldown and the
+ * attempt ceiling. Used by the gateway tray's "Update now" button.
+ */
+export async function forceServerUpdateNow(): Promise<{ ok: boolean; status: VersionStatus }> {
+  await refresh().catch(() => undefined);
+  if (!status.updateAvailable || !status.latest) {
+    return { ok: false, status: getVersionStatus() };
+  }
+  status.autoUpdate = getAutoUpdateState();
+  const ok = await forceServerAutoUpdate(
+    { version: status.latest, downloadUrl: status.downloadUrl ?? '' },
+    performShutdown,
+  );
+  status.autoUpdate = getAutoUpdateState();
+  return { ok, status: getVersionStatus() };
+}
+
+/**
  * Start the periodic check. Returns a stop function.
  * Interval defaults to 6h; set UPDATE_CHECK_INTERVAL_MS=0 to disable polling.
+ * `onShutdown` is called when an update is ready to replace this process.
  */
-export function startUpdateGuard(): () => void {
+export function startUpdateGuard(onShutdown?: (reason: string) => void): () => void {
   const pollMs = Number(process.env.UPDATE_CHECK_INTERVAL_MS ?? 6 * 60 * 60 * 1000);
+  if (onShutdown) performShutdown = onShutdown;
 
+  const mode = status.autoUpdate.installs
+    ? 'auto-install'
+    : status.autoUpdate.enabled
+      ? 'download-only'
+      : 'disabled';
   console.log(
-    `[updateGuard] started (installed v${status.current}, poll=${pollMs > 0 ? `${pollMs}ms` : 'disabled'})`
+    `[updateGuard] started (installed v${status.current}, poll=${pollMs > 0 ? `${pollMs}ms` : 'disabled'}, autoUpdate=${mode})`,
   );
   if (IS_UNKNOWN_VERSION) {
     console.warn('[updateGuard] installed version is unknown (0.0.0) - any published version will look like an update.');
+  }
+  if (status.autoUpdate.phase === 'unsupported') {
+    console.warn('[updateGuard] this platform has no self-update installer; use the shell installer instead.');
   }
 
   // One check immediately at boot so /api/version has data right away.

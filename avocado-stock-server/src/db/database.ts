@@ -7,6 +7,11 @@ import path from 'path';
 import fs from 'fs';
 import Database from 'better-sqlite3';
 import { fileURLToPath } from 'url';
+// sync.ts also imports getDb() from this module. That cycle is safe: this
+// module runs no top-level code that touches the bus, and sync.ts's use of
+// getDb() happens only inside functions, after both modules are initialised.
+import { bumpDataVersion, recordChange, usernameOf, type ChangeKind } from '../services/sync.js';
+import { NotFoundError, StaleEditError } from '../services/errors.js';
 
 export type Db = Database.Database;
 
@@ -462,6 +467,12 @@ export function openDatabase(dbPath: string): Db {
   db = new Database(dbPath);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  // Insurance, not the main mechanism: transact() takes a write lock up front
+  // so our own requests queue in-order. But a second reader process (a backup
+  // script, sqlite3 CLI during support) can hold a lock briefly, and without a
+  // busy timeout that shows up to an operator as a mysterious failure.
+  db.pragma('busy_timeout = 5000');
+  db.pragma('synchronous = NORMAL');
 
   const schema = fs.readFileSync(schemaPath, 'utf8');
   db.exec(schema);
@@ -519,6 +530,15 @@ export function openDatabase(dbPath: string): Db {
   if (!migratedTnCols.has('received_movement_date')) {
     db.exec(`ALTER TABLE transfer_notes ADD COLUMN received_movement_date TEXT`);
   }
+
+  // row_version: optimistic concurrency for the records two operators can
+  // open at the same time. Without it a PATCH is silent last-write-wins; with
+  // it a stale edit fails with 409 and the client reloads instead of
+  // quietly discarding the other user's change.
+  addRowVersion(db, 'sale_records');
+  addRowVersion(db, 'wastage_records');
+  addRowVersion(db, 'mt_purchase_orders');
+  addRowVersion(db, 'transfer_notes');
 
   const movCols = new Set(
     db.prepare(`PRAGMA table_info(stock_movements)`).all().map((c: any) => c.name),
@@ -635,13 +655,36 @@ export function run(sql: string, params: Record<string, unknown> = {}): Database
   return getDb().prepare(sql).run(params);
 }
 
-/** Run fn inside an IMMEDIATE transaction (write lock up front). */
-export function transact<T>(fn: () => T): T {
+/**
+ * Run fn inside an IMMEDIATE transaction (write lock up front).
+ *
+ * Two things happen around every committed write, and both matter for a
+ * multi-user install:
+ *
+ *   1. `data_version` is bumped INSIDE the transaction, together with the
+ *      data. Version and rows therefore commit atomically — a client can never
+ *      observe a version whose rows were rolled back, and two writes can never
+ *      publish the same version.
+ *   2. Only after a successful COMMIT do we announce the change on the live
+ *      sync bus (SSE + the /api/changes history). Announcing before commit
+ *      would tell other operators about a change that never happened.
+ *
+ * Rolled-back writes bump nothing and announce nothing.
+ */
+export function transact<T>(fn: () => T, meta?: { kind: ChangeKind; summary: string; actor?: string | null }): T {
   const d = getDb();
   d.exec('BEGIN IMMEDIATE');
   try {
     const out = fn();
+    const version = bumpDataVersion();
     d.exec('COMMIT');
+    recordChange({
+      version,
+      kind: meta?.kind ?? 'stock',
+      summary: meta?.summary ?? 'Data changed',
+      actor: meta?.actor ?? null,
+      at: new Date().toISOString(),
+    });
     return out;
   } catch (err) {
     try {
@@ -651,6 +694,103 @@ export function transact<T>(fn: () => T): T {
     }
     throw err;
   }
+}
+
+/**
+ * transact() with a human-readable activity line, resolved from the acting
+ * user. Keeps ledger call sites to one line:
+ *   return mutate(userId, 'sale', 'Sale booked', () => { ... })
+ */
+export function mutate<T>(
+  userId: number | null | undefined,
+  kind: ChangeKind,
+  summary: string,
+  fn: () => T,
+): T {
+  return transact(fn, { kind, summary, actor: usernameOf(userId) });
+}
+
+/**
+ * Add the row_version column to a table if it is missing, and seed existing
+ * rows at 1. Plain ALTER is enough here (no CHECK to relax), so this is safe
+ * to call on every startup.
+ *
+ * Table names are internal constants, never user input.
+ */
+function addRowVersion(db: Db, table: string): void {
+  const cols = new Set(db.prepare(`PRAGMA table_info(${table})`).all().map((c: any) => c.name));
+  if (!cols.has('row_version')) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1`);
+  }
+}
+
+/**
+ * Guard an edit against a concurrent change, then bump the row's version.
+ *
+ * The client sends the `rev` it loaded. If another user has already saved the
+ * same record, the version no longer matches and we throw StaleEditError (409)
+ * carrying the CURRENT version, so the client can re-fetch and re-apply instead
+ * of silently throwing the other operator's work away.
+ *
+ * Must be called inside transact(): the read-and-bump has to be atomic.
+ */
+export function bumpRowVersion(
+  table: 'sale_records' | 'wastage_records' | 'mt_purchase_orders' | 'transfer_notes',
+  id: string | number,
+  expectedRev: number | null | undefined,
+  label: string,
+): number {
+  const row = get<{ row_version: number }>(`SELECT row_version FROM ${table} WHERE id = $id`, { id });
+  if (!row) throw new NotFoundError(`${label} not found — it may have been deleted by another user.`);
+  if (expectedRev != null && expectedRev !== row.row_version) {
+    throw new StaleEditError(label, expectedRev, row.row_version);
+  }
+  const next = row.row_version + 1;
+  run(`UPDATE ${table} SET row_version = $next WHERE id = $id`, { next, id });
+  return next;
+}
+
+/**
+ * Null out every column in the database that has a foreign key to users(id),
+ * for one specific user.
+ *
+ * This is what makes DELETE /api/users/:id/hard actually work. The previous
+ * version listed a handful of columns by hand and missed transfer_notes
+ * (created_by_user_id / completed_by_user_id / resolved_by_user_id),
+ * mt_purchase_orders (grn_recorded_by / grn_reconciled_by / ...),
+ * import_receipts, transfer_note_photos and inventory_correction_audit — so
+ * deleting any operator who had touched a PO or a transfer note failed with
+ * "FOREIGN KEY constraint failed".
+ *
+ * Rather than keep a hand-maintained list, we read the foreign keys straight
+ * out of the schema. Any table that later gains an audit column pointing at
+ * users is covered automatically, and the audit history itself is preserved
+ * (the column becomes NULL, meaning "a user who has since been deleted").
+ *
+ * Must run inside a transaction. Returns how many columns were cleared.
+ */
+export function clearUserAuditReferences(database: Db, userId: number): number {
+  const tables = all<{ name: string }>(
+    `SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`,
+  );
+
+  let cleared = 0;
+  for (const { name: table } of tables) {
+    const fks = database.prepare(`PRAGMA foreign_key_list(${table})`).all() as Array<{
+      table: string;
+      from: string;
+    }>;
+    for (const fk of fks) {
+      if (fk.table !== 'users') continue;
+      // A hard delete must not cascade away business records — clear the
+      // reference instead, then let the users row go.
+      const result = database
+        .prepare(`UPDATE ${table} SET ${fk.from} = NULL WHERE ${fk.from} = ?`)
+        .run(userId);
+      if (result.changes > 0) cleared++;
+    }
+  }
+  return cleared;
 }
 
 /** Escape LIKE wildcards in user search input. */

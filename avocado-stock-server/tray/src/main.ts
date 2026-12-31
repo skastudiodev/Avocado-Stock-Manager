@@ -42,6 +42,12 @@ const ENV_FILE = path.join(DATA_ROOT, 'gateway.env');
 const LOG_DIR = path.join(DATA_ROOT, 'logs');
 const API_LOG = path.join(LOG_DIR, 'api.log');
 const GATEWAY_LOG = path.join(LOG_DIR, 'gateway.log');
+// Written by the API's self-updater: while this exists an installer owns the
+// install folder and the gateway must NOT respawn the old build underneath it.
+const PENDING_UPDATE_FILE = path.join(DATA_ROOT, 'update.pending.json');
+const UPDATE_LOG = path.join(LOG_DIR, 'update.log');
+// Same TTL the API uses for the marker.
+const PENDING_UPDATE_TTL_MS = 15 * 60 * 1000;
 
 let tray: Tray | null = null;
 let statusWindow: BrowserWindow | null = null;
@@ -51,6 +57,56 @@ let restartBackoff = 1000; // ms
 let restartTimer: ReturnType<typeof setTimeout> | null = null;
 let isQuitting = false;
 let isServiceMode = false; // set when launched as a WinSW service
+
+// ---------------------------------------------------------------------------
+// self-update awareness
+// ---------------------------------------------------------------------------
+/**
+ * Is the API mid self-update (installer queued or running)?
+ * During that window the API exits on purpose and the install folder is being
+ * replaced, so restarting it here would boot the OLD build under the installer.
+ */
+function updateInProgress(): boolean {
+  try {
+    const raw = JSON.parse(fs.readFileSync(PENDING_UPDATE_FILE, 'utf8')) as {
+      version?: string;
+      requestedAt?: string;
+    };
+    const ageMs = Date.now() - fs.statSync(PENDING_UPDATE_FILE).mtimeMs;
+    if (ageMs > PENDING_UPDATE_TTL_MS) return false;
+    logGateway(`self-update to v${raw.version ?? '?'} in progress (${Math.round(ageMs / 1000)}s) - holding off`);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Re-arm a restart once the installer has finished (or given up). */
+function waitForUpdateToFinish(): void {
+  logGateway('waiting for the installer to finish; the new server starts itself');
+  updateTray('starting');
+  statusWindow?.webContents?.send('gw-log', '[gateway] self-update running — gateway paused, the installer will restart the server.\n');
+  const poll = setInterval(() => {
+    if (isQuitting) { clearInterval(poll); return; }
+    if (!updateInProgress()) {
+      clearInterval(poll);
+      logGateway('installer finished - verifying the new server');
+      // The helper already starts the server; only spawn if nothing answered.
+      void probeHealth().then((healthy) => {
+        if (!healthy && !apiProcess) spawnApi();
+      });
+    }
+  }, 3000);
+  poll.unref?.();
+  // Never wait forever: after the TTL, resume normal supervision.
+  setTimeout(() => {
+    clearInterval(poll);
+    if (!apiProcess && !isQuitting) {
+      logGateway('update wait timed out - resuming normal supervision');
+      spawnApi();
+    }
+  }, PENDING_UPDATE_TTL_MS).unref?.();
+}
 
 // ---------------------------------------------------------------------------
 // logging
@@ -102,6 +158,13 @@ function clearStateIfMine(pid: number): void {
 function spawnApi(): void {
   if (apiProcess) return;
 
+  // A self-update owns the install folder: booting api\dist\main.js now would
+  // run the OLD build while the installer is replacing it.
+  if (updateInProgress()) {
+    waitForUpdateToFinish();
+    return;
+  }
+
   logGateway('spawning API:', RUNTIME_NODE, API_MAIN);
   apiProcess = spawn(RUNTIME_NODE, [API_MAIN], {
     cwd: API_ROOT,
@@ -131,12 +194,21 @@ function spawnApi(): void {
     logGateway(`API exited (code=${code}, signal=${signal})`);
     apiProcess = null;
     apiStartTs = null;
-    restartBackoff = Math.min(restartBackoff * 2, 30000);
 
     if (isQuitting) {
       updateTray('stopped');
       return;
     }
+
+    // The API shut itself down so the self-update installer could replace it.
+    // Hand the machine over instead of restarting the build being replaced.
+    if (updateInProgress()) {
+      restartBackoff = 1000;
+      waitForUpdateToFinish();
+      return;
+    }
+
+    restartBackoff = Math.min(restartBackoff * 2, 30000);
     const cleanExit = code === 0 || signal === 'SIGTERM';
     if (cleanExit && isServiceMode) {
       // Service mode: a clean exit means stop, don't loop forever.
@@ -150,6 +222,10 @@ function spawnApi(): void {
   apiProcess.on('error', (err) => {
     logGateway('API spawn error:', (err as Error).message);
     apiProcess = null;
+    if (updateInProgress()) {
+      waitForUpdateToFinish();
+      return;
+    }
     scheduleRestart();
   });
 
@@ -161,9 +237,23 @@ function scheduleRestart(): void {
   if (restartTimer) clearTimeout(restartTimer);
   restartTimer = setTimeout(() => {
     restartTimer = null;
+    if (updateInProgress()) {
+      waitForUpdateToFinish();
+      return;
+    }
     logGateway(`restarting API in ${restartBackoff}ms...`);
     spawnApi();
   }, restartBackoff);
+}
+
+/** Ask the API (or whatever the installer started) whether it is healthy. */
+async function probeHealth(): Promise<boolean> {
+  try {
+    const res = await fetch('http://127.0.0.1:3001/health', { signal: AbortSignal.timeout(3000) });
+    return res.ok;
+  } catch {
+    return false;
+  }
 }
 
 function stopApi(): void {
@@ -237,6 +327,18 @@ function buildMenu(): Menu {
       click: checkForUpdates,
     },
     {
+      // The server installs published updates by itself; this forces one now.
+      label: 'Update server now',
+      click: () => { void triggerServerUpdate(); },
+    },
+    {
+      label: 'Open update log',
+      click: () => {
+        if (fs.existsSync(UPDATE_LOG)) void shell.openPath(UPDATE_LOG);
+        else void shell.openPath(LOG_DIR);
+      },
+    },
+    {
       label: 'Launch Avocado Stock Client',
       click: () => { void shell.openExternal('avocado-stock://open'); },
       enabled: true,
@@ -278,6 +380,16 @@ ipcMain.handle('gw-snapshot', () => ({
 ipcMain.handle('gw-restart', () => { restartApi(); });
 ipcMain.handle('gw-open-logs', () => { void shell.openPath(LOG_DIR); });
 ipcMain.handle('gw-open-data', () => { void shell.openPath(DATA_ROOT); });
+ipcMain.handle('gw-update-now', async () => await triggerServerUpdate());
+ipcMain.handle('gw-update-status', async () => {
+  const status = await fetchVersionStatus(true);
+  publishUpdateStatus(status);
+  return status;
+});
+ipcMain.handle('gw-open-update-log', () => {
+  if (fs.existsSync(UPDATE_LOG)) void shell.openPath(UPDATE_LOG);
+  else void shell.openPath(LOG_DIR);
+});
 
 // ---------------------------------------------------------------------------
 // autostart (Task Scheduler AtLogon task + HKCU Run fallback)
@@ -382,44 +494,168 @@ function removeService(): void {
 // ---------------------------------------------------------------------------
 // updates
 // ---------------------------------------------------------------------------
+interface ServerAutoUpdateState {
+  enabled?: boolean;
+  installs?: boolean;
+  phase?: string;
+  targetVersion?: string | null;
+  error?: string | null;
+  downloadedBytes?: number;
+  totalBytes?: number | null;
+  attempts?: number;
+  lastAttemptAt?: string | null;
+  lastSuccessAt?: string | null;
+  lastSuccessVersion?: string | null;
+  pending?: boolean;
+}
+
+interface ServerVersionStatus {
+  current?: string;
+  latest?: string | null;
+  updateAvailable?: boolean;
+  downloadUrl?: string | null;
+  lastError?: string | null;
+  autoUpdate?: ServerAutoUpdateState;
+}
+
+async function fetchVersionStatus(refresh: boolean): Promise<ServerVersionStatus | null> {
+  try {
+    const res = await fetch(`http://127.0.0.1:3001/api/version${refresh ? '?refresh=1' : ''}`);
+    if (!res.ok) return null;
+    const payload = await res.json() as { data?: ServerVersionStatus };
+    return payload.data ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/** Push whatever the API currently reports into the status window. */
+function publishUpdateStatus(status: ServerVersionStatus | null): void {
+  if (!status || !statusWindow) return;
+  const auto = status.autoUpdate ?? {};
+  statusWindow.webContents.send('gw-update', {
+    latest: status.latest ?? null,
+    running: status.current ?? '0.0.0',
+    outOfDate: status.updateAvailable === true,
+    url: status.downloadUrl ?? null,
+    phase: auto.phase ?? 'idle',
+    enabled: auto.enabled !== false,
+    installs: auto.installs !== false,
+    error: auto.error ?? status.lastError ?? null,
+    downloadedBytes: auto.downloadedBytes ?? 0,
+    totalBytes: auto.totalBytes ?? null,
+    attempts: auto.attempts ?? 0,
+    lastSuccessVersion: auto.lastSuccessVersion ?? null,
+    pending: auto.pending === true || updateInProgress(),
+  });
+}
+
+/**
+ * Background poll of the API's own update state.
+ * The server installs updates by itself; the tray only reports it.
+ */
+function startUpdateStatusPoll(): void {
+  const timer = setInterval(() => {
+    if (isQuitting) { clearInterval(timer); return; }
+    void fetchVersionStatus(false).then((status) => {
+      publishUpdateStatus(status);
+      if (status?.current) {
+        updateTray(apiProcess ? 'running' : 'stopped');
+      }
+    });
+  }, 60 * 1000);
+  timer.unref?.();
+  void fetchVersionStatus(true).then(publishUpdateStatus);
+}
+
+/** Ask the API to download + install its own update right now. */
+async function triggerServerUpdate(): Promise<boolean> {
+  try {
+    logGateway('requesting server self-update from the API...');
+    const res = await fetch('http://127.0.0.1:3001/api/version/update', { method: 'POST' });
+    const payload = await res.json().catch(() => ({})) as { ok?: boolean; error?: string; data?: ServerVersionStatus };
+    publishUpdateStatus(payload.data ?? null);
+    if (payload.ok) {
+      logGateway('server accepted the update: it is downloading, backing up and restarting itself.');
+      return true;
+    }
+    logGateway(`server refused the update: ${payload.error ?? `HTTP ${res.status}`}`);
+    void dialog.showMessageBox({
+      type: 'error',
+      title: 'Update failed',
+      message: 'The server could not update itself.',
+      detail: payload.error ?? `The update request failed with HTTP ${res.status}.`,
+    });
+    return false;
+  } catch (err) {
+    logGateway('update request failed:', (err as Error).message);
+    void dialog.showMessageBox({
+      type: 'error',
+      title: 'Update failed',
+      message: 'Could not reach the server to start the update.',
+      detail: (err as Error).message,
+    });
+    return false;
+  }
+}
+
 async function checkForUpdates(): Promise<void> {
   try {
-    const res = await fetch('http://127.0.0.1:3001/api/version?refresh=1');
-    if (!res.ok) throw new Error(`Local version check returned HTTP ${res.status}`);
-    const payload = await res.json() as {
-      data?: {
-        current?: string;
-        latest?: string | null;
-        updateAvailable?: boolean;
-        downloadUrl?: string | null;
-        lastError?: string | null;
-      };
-    };
-    const status = payload.data;
-    const latest = status?.latest;
-    const running = status?.current ?? '0.0.0';
-    const url = status?.downloadUrl ?? null;
-    if (!latest) throw new Error(status?.lastError || 'No latest server release is available.');
-    const outOfDate = status?.updateAvailable === true;
-    void (statusWindow?.webContents?.send?.('gw-update', { latest, running, outOfDate, url }));
-    if (outOfDate) {
-      const choice = await new Promise<boolean>((resolve) => {
-        dialog.showMessageBox({
-          type: 'info',
-          title: 'Update available',
-          message: `Avocado Stock Server v${latest} is available (running v${running}).`,
-          detail: url
-            ? 'Download the installer now? A SQLite backup will be taken before the update.'
-            : 'The latest release has no server installer asset yet.',
-          buttons: [url ? 'Download installer' : 'OK', 'Later'],
-        }).then(({ response }) => resolve(response === 0));
+    const status = await fetchVersionStatus(true);
+    if (!status) throw new Error('Local version check failed (is the API running?).');
+
+    const latest = status.latest ?? null;
+    const running = status.current ?? '0.0.0';
+    const url = status.downloadUrl ?? null;
+    const auto = status.autoUpdate ?? {};
+    const outOfDate = status.updateAvailable === true;
+    publishUpdateStatus(status);
+
+    if (!outOfDate) {
+      const note = auto.lastSuccessVersion
+        ? `You are up to date (v${running}). Last self-update: v${auto.lastSuccessVersion}.`
+        : `You are up to date (v${running}).`;
+      void dialog.showMessageBox({ type: 'info', title: 'Avocado Stock Gateway', message: note });
+      return;
+    }
+
+    if (!latest) throw new Error(status.lastError || 'No latest server release is available.');
+
+    // Auto-update on: the server already handles this on its own, so offer to
+    // do it NOW rather than sending the operator to a browser download.
+    if (auto.enabled !== false && auto.installs !== false && url) {
+      const choice = await dialog.showMessageBox({
+        type: 'info',
+        title: 'Update available',
+        message: `Avocado Stock Server v${latest} is available (running v${running}).`,
+        detail:
+          (auto.phase === 'downloading' || auto.phase === 'installing'
+            ? `The server is already ${auto.phase}. `
+            : 'The server updates itself automatically. ') +
+          'Update right now? A SQLite backup is taken first, the installer runs without prompts, and the server restarts itself.',
+        buttons: ['Update now', 'Let it auto-update later', 'Download installer instead'],
+        defaultId: 0,
+        cancelId: 1,
       });
-      if (choice && url) {
+      if (choice.response === 0) {
+        await triggerServerUpdate();
+      } else if (choice.response === 2) {
         void shell.openExternal(url);
       }
-    } else if (!outOfDate) {
-      void dialog.showMessageBox({ type: 'info', title: 'Avocado Stock Gateway', message: 'You are up to date.' });
+      return;
     }
+
+    // Auto-update off / nothing installable: fall back to a manual download.
+    const choice = await dialog.showMessageBox({
+      type: 'info',
+      title: 'Update available',
+      message: `Avocado Stock Server v${latest} is available (running v${running}).`,
+      detail: auto.installs === false
+        ? 'AUTO_UPDATE is set to download-only/off, so the installer will not run itself. Download it and run it manually.'
+        : 'The latest release has no server installer asset yet.',
+      buttons: [url ? 'Download installer' : 'OK', 'Later'],
+    });
+    if (choice.response === 0 && url) void shell.openExternal(url);
   } catch (err) {
     logGateway('update check failed:', (err as Error).message);
     void dialog.showMessageBox({ type: 'error', title: 'Avocado Stock Gateway', message: 'Could not check for updates right now.' });
@@ -453,6 +689,7 @@ app.whenReady().then(() => {
 
   spawnApi();
   updateTray('starting');
+  startUpdateStatusPoll();
 });
 
 app.on('window-all-closed', () => {

@@ -504,6 +504,21 @@
       <span>ℹ️ Storage: %ProgramData%\avocado-stock</span>
     </div>
   </div>
+
+  <!-- Update Controls (only shown when an update is available) -->
+  <div id="updatePanel" class="controls-bar" style="display:none">
+    <div class="btn-group">
+      <button id="btnUpdateNow" class="btn btn-primary">
+        <span>⬆️ Update Server Now</span>
+      </button>
+      <button id="btnOpenUpdateLog" class="btn btn-tonal">
+        <span>📜 Update Log</span>
+      </button>
+    </div>
+    <div id="updateDetail" class="hint-text">
+      <span>Server updates itself automatically.</span>
+    </div>
+  </div>
 </main>
 
 <script>
@@ -548,24 +563,67 @@
       }
     }
 
+    const updatePanel = $('updatePanel');
+    const updateDetail = $('updateDetail');
+
+    function formatBytes(n) {
+      if (!n || n <= 0) return '0 B';
+      const units = ['B', 'KB', 'MB', 'GB'];
+      const i = Math.min(Math.floor(Math.log(n) / Math.log(1024)), units.length - 1);
+      return (n / Math.pow(1024, i)).toFixed(i === 0 ? 0 : 1) + ' ' + units[i];
+    }
+
+    function renderUpdate(data) {
+      installedVal.textContent = data.running ?? '—';
+      latestVal.textContent = data.latest ?? '—';
+
+      const phase = data.phase || 'idle';
+      const busy = phase === 'downloading' || phase === 'installing' || data.pending === true;
+
+      if (busy) {
+        updateTag.textContent = phase === 'downloading' ? 'DOWNLOADING UPDATE' : 'INSTALLING UPDATE';
+        updateTag.className = 'badge-tag info';
+      } else if (data.outOfDate) {
+        updateTag.textContent = 'UPDATE AVAILABLE';
+        updateTag.className = 'badge-tag danger';
+      } else if (data.outOfDate === false) {
+        updateTag.textContent = 'UP TO DATE';
+        updateTag.className = 'badge-tag success';
+      } else {
+        updateTag.textContent = '—';
+        updateTag.className = 'badge-tag info';
+      }
+
+      const showPanel = data.outOfDate === true || busy;
+      updatePanel.style.display = showPanel ? '' : 'none';
+      $('btnUpdateNow').disabled = busy;
+
+      if (busy) {
+        if (phase === 'downloading' && data.totalBytes) {
+          const pct = Math.min(100, Math.round((data.downloadedBytes / data.totalBytes) * 100));
+          updateDetail.textContent =
+            `Downloading v${data.latest ?? '?'}: ${pct}% (${formatBytes(data.downloadedBytes)} of ${formatBytes(data.totalBytes)})`;
+        } else if (phase === 'installing') {
+          updateDetail.textContent = 'Installing — the server restarts itself in a few seconds.';
+        } else {
+          updateDetail.textContent = 'The server is preparing the update…';
+        }
+      } else if (phase === 'failed' && data.error) {
+        updateDetail.textContent = 'Last attempt failed: ' + data.error;
+      } else if (data.installs === false) {
+        updateDetail.textContent = 'Auto-install is off (AUTO_UPDATE=download/off). Install the update manually.';
+      } else if (data.lastSuccessVersion) {
+        updateDetail.textContent =
+          `Server updates itself automatically. Last self-update: v${data.lastSuccessVersion}.`;
+      } else {
+        updateDetail.textContent = 'Server updates itself automatically.';
+      }
+    }
+
     if (gw) {
       gw.onApiLog((text) => appendLog('api', text));
       gw.onGwLog((text) => appendLog('gw', text));
-      
-      gw.onUpdate((data) => {
-        installedVal.textContent = data.running ?? '—';
-        latestVal.textContent = data.latest ?? '—';
-        if (data.outOfDate) {
-          updateTag.textContent = 'UPDATE AVAILABLE';
-          updateTag.className = 'badge-tag danger';
-        } else if (data.outOfDate === false) {
-          updateTag.textContent = 'UP TO DATE';
-          updateTag.className = 'badge-tag success';
-        } else {
-          updateTag.textContent = '—';
-          updateTag.className = 'badge-tag info';
-        }
-      });
+      gw.onUpdate((data) => renderUpdate(data));
     }
 
     async function refresh() {
@@ -592,9 +650,29 @@
     $('btnClearLog').onclick = () => {
       apiLog.innerHTML = '';
     };
+    $('btnUpdateNow').onclick = async () => {
+      if (!gw?.updateNow) return;
+      $('btnUpdateNow').disabled = true;
+      updateDetail.textContent = 'Asking the server to download and install the update…';
+      await gw.updateNow();
+      setTimeout(async () => {
+        const status = await gw.updateStatus?.();
+        if (status) renderUpdate(status);
+      }, 500);
+    };
+    $('btnOpenUpdateLog').onclick = async () => {
+      if (gw?.openUpdateLog) await gw.openUpdateLog();
+    };
 
     refresh();
     setInterval(refresh, 3000);
+    setInterval(async () => {
+      if (!gw?.updateStatus) return;
+      try {
+        const status = await gw.updateStatus();
+        if (status) renderUpdate(status);
+      } catch { /* quiet */ }
+    }, 15000);
   })();
 </script>
 </body>

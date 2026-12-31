@@ -39,10 +39,18 @@ export const SERVER_PACKAGE_NAMES: ReadonlySet<string> = new Set([
 export interface GatewayPaths {
   /** Folder containing the running server code (and its package.json). */
   appRoot: string;
+  /** The folder the gateway installer unpacked: parent of api/ and runtime/. */
+  installRoot: string;
   /** Mutable data folder: sqlite file, backups/, logs/, gateway.env, state. */
   dataDir: string;
   backupDir: string;
   logDir: string;
+  /** updates/ — downloaded installers + the script that applies them. */
+  updateDir: string;
+  /** update.pending.json — "an installer is running right now" marker. */
+  pendingUpdateFile: string;
+  /** update.state.json — durable history of auto-update attempts. */
+  updateStateFile: string;
   /** gateway.env — operator-editable config that survives reinstalls. */
   envFile: string;
   /** gateway.state.json — pid/port/startedAt, used as the single-instance lock. */
@@ -292,9 +300,16 @@ function build(): GatewayPaths {
 
   const paths: GatewayPaths = {
     appRoot,
+    // Installed layout is <root>\api\dist\main.js, so the installer root is the
+    // folder above api/. In development (tsx from src/) that resolves to the
+    // repository folder, which simply has no runtime/ or tray/ next to it.
+    installRoot: path.dirname(appRoot),
     dataDir,
     backupDir: path.join(dataDir, 'backups'),
     logDir: path.join(dataDir, 'logs'),
+    updateDir: path.join(dataDir, 'updates'),
+    pendingUpdateFile: path.join(dataDir, 'update.pending.json'),
+    updateStateFile: path.join(dataDir, 'update.state.json'),
     envFile: path.join(dataDir, 'gateway.env'),
     stateFile: path.join(dataDir, 'gateway.state.json'),
     packageFile,
@@ -305,6 +320,7 @@ function build(): GatewayPaths {
   fs.mkdirSync(paths.dataDir, { recursive: true });
   fs.mkdirSync(paths.backupDir, { recursive: true });
   fs.mkdirSync(paths.logDir, { recursive: true });
+  fs.mkdirSync(paths.updateDir, { recursive: true });
 
   paths.migratedFrom = migrateLegacyData(paths.dataDir, paths.legacyDataDir);
 

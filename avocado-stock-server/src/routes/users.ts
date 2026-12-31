@@ -5,7 +5,8 @@
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { authenticate, adminOnly, hashPassword } from '../middleware/auth.js';
-import { getDb } from '../db/database.js';
+import { getDb, transact, clearUserAuditReferences } from '../db/database.js';
+import { dropPresence } from '../services/sync.js';
 import type { User, UserUpdateInput } from '../types/inventory.js';
 
 const updateUserSchema = z.object({
@@ -125,8 +126,8 @@ export async function usersRoutes(app: FastifyInstance) {
     }
 
     const target = getDb()
-      .prepare(`SELECT role, is_active FROM users WHERE id = ?`)
-      .get(userId) as { role: string; is_active: number } | undefined;
+      .prepare(`SELECT id, username, role, is_active FROM users WHERE id = ?`)
+      .get(userId) as { id: number; username: string; role: string; is_active: number } | undefined;
     if (!target) {
       return reply.code(404).send({ ok: false, error: 'User not found' });
     }
@@ -140,22 +141,30 @@ export async function usersRoutes(app: FastifyInstance) {
       }
     }
 
+    // Which tables point at users(id) is read from the schema itself, so a
+    // hard delete can no longer fail with "FOREIGN KEY constraint failed"
+    // because some audit column was missing from a hand-written list.
     const db = getDb();
-    db.exec('BEGIN IMMEDIATE');
     try {
-      // Clear audit FK references so the delete doesn't violate constraints.
-      db.prepare(`UPDATE stock_movements SET created_by_user_id = NULL WHERE created_by_user_id = ?`).run(userId);
-      db.prepare(`UPDATE sale_records SET created_by_user_id = NULL WHERE created_by_user_id = ?`).run(userId);
-      db.prepare(`UPDATE sale_records SET last_modified_by = NULL WHERE last_modified_by = ?`).run(userId);
-      db.prepare(`UPDATE wastage_records SET created_by_user_id = NULL WHERE created_by_user_id = ?`).run(userId);
-      db.prepare(`UPDATE wastage_records SET last_modified_by = NULL WHERE last_modified_by = ?`).run(userId);
-      db.prepare(`DELETE FROM users WHERE id = ?`).run(userId);
-      db.exec('COMMIT');
+      transact(() => {
+        const clearedColumns = clearUserAuditReferences(db, userId);
+        db.prepare(`DELETE FROM users WHERE id = ?`).run(userId);
+        return clearedColumns;
+      }, { kind: 'users', summary: `User "${target.username}" deleted` });
     } catch (err) {
-      try { db.exec('ROLLBACK'); } catch { /* no-op */ }
+      // An FK we somehow did not cover is a data problem, not a crash: say so.
+      if ((err as { code?: string })?.code === 'SQLITE_CONSTRAINT_FOREIGNKEY') {
+        return reply.code(409).send({
+          ok: false,
+          error:
+            `Cannot delete ${target.username}: a record still references them and could not be detached. ` +
+            'Deactivate the user instead — that blocks the account immediately.',
+        });
+      }
       throw err;
     }
 
+    dropPresence(userId);
     return reply.send({ ok: true, data: { message: 'User deleted' } });
   });
 }

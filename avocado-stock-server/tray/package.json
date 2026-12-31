@@ -1,7 +1,7 @@
 {
   "name": "avocado-stock-gateway",
   "productName": "Avocado Stock Gateway",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "description": "System-tray supervisor for the Avocado Stock Server Fastify API.",
   "author": "skastudiodev",
   "license": "MIT",

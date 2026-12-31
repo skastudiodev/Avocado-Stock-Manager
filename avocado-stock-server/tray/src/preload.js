@@ -11,6 +11,11 @@ contextBridge.exposeInMainWorld('gateway', {
   restart: () => ipcRenderer.invoke('gw-restart'),
   openLogs: () => ipcRenderer.invoke('gw-open-logs'),
   openData: () => ipcRenderer.invoke('gw-open-data'),
+  /** Make the server download + install its own update immediately. */
+  updateNow: () => ipcRenderer.invoke('gw-update-now'),
+  /** Ask the server for its current release + self-update state. */
+  updateStatus: () => ipcRenderer.invoke('gw-update-status'),
+  openUpdateLog: () => ipcRenderer.invoke('gw-open-update-log'),
   /** Stream of log lines pushed by main. */
   onApiLog: (cb) => {
     const sub = (event, text) => cb(text);

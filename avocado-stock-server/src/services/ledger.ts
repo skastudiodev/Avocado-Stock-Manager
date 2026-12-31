@@ -10,7 +10,7 @@
 //   * created_by_user_id for audit trail.
 // ============================================================================
 
-import { all, get, run, transact, likeParam, getDb } from '../db/database.js'
+import { all, get, run, transact, mutate, bumpRowVersion, likeParam, getDb } from '../db/database.js'
 import { createBackupSafe } from '../db/backup.js'
 import type {
   AvailableContainer,
@@ -41,7 +41,11 @@ import type {
 import { isMix, roundPcs, toPieces, parseCount, MIX } from './conversions.js'
 import type { TransferLineInput, PoDispatchLineInput, SaleLineInput, WastageLineInput } from '../types/inventory.js'
 
-export class LedgerError extends Error {}
+// LedgerError now lives in services/errors.ts so the HTTP layer can map it to
+// 400/409/404 instead of a bare 500. Re-exported here because every service
+// (transfer-notes.ts, routes/*) already imports it from this module.
+import { LedgerError, ConflictError, NotFoundError, StaleEditError } from './errors.js'
+export { LedgerError, ConflictError, NotFoundError, StaleEditError }
 
 // ---------------------------------------------------------------------------
 // Internal helpers
@@ -261,7 +265,7 @@ export interface MutationResult {
  */
 export function recordImport(input: ImportInput, userId?: number): MutationResult {
   const backup = createBackupSafe('before-import')
-  return transact(() => {
+  return mutate(userId, 'import', 'Import receipt booked', () => {
     const receiptId = generateCorrectionId('I')
     const existing = get<{ id: number; brand_id: number }>(
       `SELECT id, brand_id FROM containers WHERE container_code = $code COLLATE NOCASE`,
@@ -474,7 +478,7 @@ export function correctImportReceipt(
     'edit',
   )
   const backup = createBackupSafe('before-import-correction')
-  return transact(() => {
+  return mutate(userId, 'import', 'Import receipt corrected', () => {
     const receipt = get<ImportReceiptRow>(
       `SELECT r.*, c.brand_id, c.container_code
          FROM import_receipts r JOIN containers c ON c.id = r.container_id
@@ -575,7 +579,7 @@ export function voidImportReceipt(
 ): MutationResult {
   if (userRole !== 'ADMIN') throw new LedgerError('Only admins can void import receipts.')
   const backup = createBackupSafe('before-import-void')
-  return transact(() => {
+  return mutate(userId, 'import', 'Import receipt voided', () => {
     const receipt = getImportReceiptDetail(receiptId)
     if (!receipt) throw new LedgerError(`Import receipt ${receiptId} not found.`)
     if (receipt.status === 'VOIDED') throw new LedgerError('Import receipt already voided.')
@@ -657,7 +661,7 @@ export function recordBulkTransfer(input: BulkTransferInput, userId?: number): M
     .map((l) => ({ ...l, qty_pcs: roundPcs(l.qty_pcs) }))
   if (lines.length === 0) throw new LedgerError('Add at least one transfer line with quantity.')
 
-  return transact(() => {
+  return mutate(userId, 'transfer', 'Bulk transfer moved', () => {
     const destStorage = get<{ branch_id: number }>(
       `SELECT branch_id FROM storage_locations WHERE id = $id`,
       { id: input.to_storage_location_id },
@@ -745,7 +749,7 @@ export function recordBulkTransfer(input: BulkTransferInput, userId?: number): M
  */
 export function dispatchAgainstPo(input: PoDispatchInput, userId?: number): MutationResult & { po_id?: number } {
   const backup = createBackupSafe('before-po-dispatch')
-  return transact(() => {
+  return mutate(userId, 'po', 'PO dispatched', () => {
     const lines: Array<{ src: InventoryRow; qty: number }> = []
     if (input.lines && input.lines.length > 0) {
       for (const line of input.lines) {
@@ -865,7 +869,7 @@ export function dispatchAgainstPo(input: PoDispatchInput, userId?: number): Muta
  */
 export function recordPoReceiving(input: PoReceivingInput, userId?: number): MutationResult {
   const backup = createBackupSafe('before-po-receiving')
-  return transact(() => {
+  return mutate(userId, 'po', 'Receiving recorded', () => {
     const po = get<PurchaseOrderAuditRow>(
       `SELECT * FROM mt_purchase_orders WHERE id = $id`,
       { id: input.po_id },
@@ -972,7 +976,7 @@ export function recordPoReceiving(input: PoReceivingInput, userId?: number): Mut
  */
 export function recordPoGrn(input: PoGrnInput, userId?: number): MutationResult & { pending_differences?: number } {
   const backup = createBackupSafe('before-po-grn')
-  return transact(() => {
+  return mutate(userId, 'po', 'GRN recorded', () => {
     const po = get<PurchaseOrderAuditRow>(
       `SELECT * FROM mt_purchase_orders WHERE id = $id`,
       { id: input.po_id },
@@ -1056,7 +1060,7 @@ export function resolvePoGrnDifference(
 ): MutationResult {
   if (userRole === 'VIEWER') throw new LedgerError('Viewers cannot resolve GRN differences.')
   const backup = createBackupSafe('before-grn-difference')
-  return transact(() => {
+  return mutate(userId, 'po', 'GRN difference resolved', () => {
     const po = get<PurchaseOrderAuditRow>(
       `SELECT * FROM mt_purchase_orders WHERE id = $id`,
       { id: poId },
@@ -1162,6 +1166,7 @@ export function editPoReceiving(
   input: Omit<PoReceivingInput, 'po_id'>,
   userId: number,
   userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+  expectedRev?: number | null,
 ): MutationResult {
   const currentPo = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
   if (!currentPo) throw new LedgerError(`PO #${poId} not found`)
@@ -1177,9 +1182,10 @@ export function editPoReceiving(
     'edit',
   )
   const backup = createBackupSafe('before-receiving-correction')
-  return transact(() => {
+  return mutate(userId, 'po', 'Receiving corrected', () => {
     const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
     if (!po) throw new LedgerError(`PO #${poId} not found`)
+    bumpRowVersion('mt_purchase_orders', poId, expectedRev, `PO "${po.po_number}"`)
     const before = getPurchaseOrderSnapshot(poId)
     const received = roundPcs(input.received_pcs)
     const qc = roundPcs(input.qc_loss_pcs)
@@ -1281,7 +1287,7 @@ export function deletePoReceiving(
 ): MutationResult {
   if (userRole !== 'ADMIN') throw new LedgerError('Only admins can delete a Receiving record.')
   const backup = createBackupSafe('before-receiving-void')
-  return transact(() => {
+  return mutate(userId, 'po', 'Receiving deleted', () => {
     const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
     if (!po) throw new LedgerError(`PO #${poId} not found`)
     if (po.voided_at) throw new LedgerError('Cannot delete a Receiving on a voided purchase order.')
@@ -1305,7 +1311,7 @@ export function convertMixPackStock(
   userId?: number,
 ): MutationResult & { converted_pcs?: number; converted_packs?: number } {
   const backup = createBackupSafe('before-mix-pack-conversion')
-  return transact(() => {
+  return mutate(userId, 'stock', 'MIX stock packed/unpacked', () => {
     const src = getInventoryById(input.inventory_id)
     if (!isMix(src.count_code)) {
       throw new LedgerError('Only MIX stock can be converted between pcs and boxes/crates.')
@@ -1440,7 +1446,7 @@ function generateTxnGroup(prefix: 'S' | 'W'): string {
  */
 export function recordSale(input: SaleInput, userId?: number): MutationResult {
   const backup = createBackupSafe('before-sale')
-  return transact(() => {
+  return mutate(userId, 'sale', 'Sale booked', () => {
     if (!input.lines || input.lines.length === 0) {
       throw new LedgerError('Sale must have at least one line.')
     }
@@ -1535,7 +1541,7 @@ export function recordSaleLegacy(input: SaleLegacyInput, userId?: number): Mutat
  */
 export function recordWastage(input: WastageInput, userId?: number): MutationResult {
   const backup = createBackupSafe('before-wastage')
-  return transact(() => {
+  return mutate(userId, 'wastage', 'Wastage written off', () => {
     if (!input.lines || input.lines.length === 0) {
       throw new LedgerError('Wastage must have at least one line.')
     }
@@ -1636,9 +1642,10 @@ export function editSale(
   notes: string | null,
   userId: number,
   userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+  expectedRev?: number | null,
 ): MutationResult {
   const backup = createBackupSafe('before-sale-edit')
-  return transact(() => {
+  return mutate(userId, 'sale', 'Sale edited', () => {
     const record = get<{
       id: string
       party_id: number
@@ -1651,6 +1658,8 @@ export function editSale(
     )
     if (!record) throw new LedgerError(`Sale record ${txnGroup} not found`)
     if (record.status === 'VOIDED') throw new LedgerError('Cannot edit a voided sale.')
+    // Fails with 409 if another operator saved this sale after we loaded it.
+    bumpRowVersion('sale_records', txnGroup, expectedRev, `sale ${txnGroup}`)
     const partyId = newPartyId ?? record.party_id
     const party = get<{ channel: string }>(`SELECT channel FROM parties WHERE id = $id`, { id: partyId })
     if (!party || party.channel === 'MT') {
@@ -1754,15 +1763,17 @@ export function editWastage(
   notes: string | null,
   userId: number,
   userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+  expectedRev?: number | null,
 ): MutationResult {
   const backup = createBackupSafe('before-wastage-edit')
-  return transact(() => {
+  return mutate(userId, 'wastage', 'Wastage edited', () => {
     const record = get<{ id: string; created_at: string; created_by_user_id: number | null; status: string }>(
       `SELECT * FROM wastage_records WHERE id = $id`,
       { id: txnGroup },
     )
     if (!record) throw new LedgerError(`Wastage record ${txnGroup} not found`)
     if (record.status === 'VOIDED') throw new LedgerError('Cannot edit a voided wastage.')
+    bumpRowVersion('wastage_records', txnGroup, expectedRev, `wastage ${txnGroup}`)
 
     const isOwner = record.created_by_user_id === userId
     const withinWindow = isWithinEditWindow(record.created_at)
@@ -1852,15 +1863,17 @@ export function voidSale(
   txnGroup: string,
   userId: number,
   userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+  expectedRev?: number | null,
 ): MutationResult {
   const backup = createBackupSafe('before-sale-void')
-  return transact(() => {
+  return mutate(userId, 'sale', 'Sale voided', () => {
     const record = get<{ id: string; created_at: string; created_by_user_id: number | null; status: string }>(
       `SELECT * FROM sale_records WHERE id = $id`,
       { id: txnGroup },
     )
     if (!record) throw new LedgerError(`Sale record ${txnGroup} not found`)
     if (record.status === 'VOIDED') throw new LedgerError('Sale already voided.')
+    bumpRowVersion('sale_records', txnGroup, expectedRev, `sale ${txnGroup}`)
 
     const isOwner = record.created_by_user_id === userId
     const withinWindow = isWithinEditWindow(record.created_at)
@@ -1901,15 +1914,17 @@ export function voidWastage(
   txnGroup: string,
   userId: number,
   userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+  expectedRev?: number | null,
 ): MutationResult {
   const backup = createBackupSafe('before-wastage-void')
-  return transact(() => {
+  return mutate(userId, 'wastage', 'Wastage voided', () => {
     const record = get<{ id: string; created_at: string; created_by_user_id: number | null; status: string }>(
       `SELECT * FROM wastage_records WHERE id = $id`,
       { id: txnGroup },
     )
     if (!record) throw new LedgerError(`Wastage record ${txnGroup} not found`)
     if (record.status === 'VOIDED') throw new LedgerError('Wastage already voided.')
+    bumpRowVersion('wastage_records', txnGroup, expectedRev, `wastage ${txnGroup}`)
 
     const isOwner = record.created_by_user_id === userId
     const withinWindow = isWithinEditWindow(record.created_at)
@@ -2312,7 +2327,7 @@ export function listPurchaseOrders(filters: StockFilters = {}): MtPurchaseOrder[
     p.search = likeParam(filters.search)
   }
   const pos = all<MtPurchaseOrder>(
-    `SELECT po.*, b.name AS brand_name, c.container_code, pt.name AS party_name,
+    `SELECT po.*, po.row_version AS rev, b.name AS brand_name, c.container_code, pt.name AS party_name,
             (SELECT MAX(m.movement_date) FROM stock_movements m
               WHERE m.po_id = po.id AND m.movement_type IN ('MT_RECEIVED','MT_QC_LOSS','MT_RETURN_MIX')
                 AND m.voided_at IS NULL) AS grn_date,
@@ -2384,6 +2399,7 @@ export function editDispatchedPo(
   input: PoDispatchInput,
   userId: number,
   userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+  expectedRev?: number | null,
 ): MutationResult {
   const currentPo = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
   if (!currentPo) throw new LedgerError(`PO #${poId} not found`)
@@ -2393,10 +2409,11 @@ export function editDispatchedPo(
     throw new LedgerError('Only admins can edit a PO after its GRN has been reconciled.')
   }
   const backup = createBackupSafe('before-po-edit')
-  return transact(() => {
+  return mutate(userId, 'po', 'PO edited', () => {
     const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
     if (!po) throw new LedgerError(`PO #${poId} not found`)
     if (po.voided_at) throw new LedgerError('Cannot edit a voided purchase order.')
+    bumpRowVersion('mt_purchase_orders', poId, expectedRev, `PO "${po.po_number}"`)
     assertCorrectionPermission(po.created_at, po.created_by_user_id, userId, userRole, 'edit')
     if (po.status === 'RECEIVED' && userRole !== 'ADMIN') {
       throw new LedgerError('Only admins can edit a PO after its GRN has been reconciled.')
@@ -2541,7 +2558,7 @@ export function editDispatchedPo(
 
 export function deleteDispatchedPo(poId: number, userId?: number): MutationResult & { restoredLines: PoLineRow[] } {
   const backup = createBackupSafe('before-po-delete')
-  return transact(() => {
+  return mutate(userId, 'po', 'PO deleted', () => {
     const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
     if (!po) throw new LedgerError(`PO #${poId} not found`)
     if (po.voided_at) throw new LedgerError('Purchase order already voided.')
@@ -2629,6 +2646,8 @@ export interface SaleSummaryRow {
   created_by_username: string | null
   editable: boolean
   within_edit_window: boolean
+  /** Optimistic-concurrency token: echo this back as `rev` when editing. */
+  rev: number
 }
 
 export interface TransactionEditLine extends InventoryRow {
@@ -2642,6 +2661,7 @@ export interface SaleEditDetail {
   invoice_number: string | null
   notes: string | null
   status: string
+  rev: number
   lines: TransactionEditLine[]
 }
 
@@ -2652,6 +2672,7 @@ export interface WastageEditDetail {
   invoice_number: string | null
   notes: string | null
   status: string
+  rev: number
   lines: TransactionEditLine[]
 }
 
@@ -2680,7 +2701,7 @@ function transactionEditLines(txnGroup: string, movementTypeSql: string): Transa
 
 export function getSaleEditDetail(txnGroup: string): SaleEditDetail | null {
   const header = get<Omit<SaleEditDetail, 'lines'>>(
-    `SELECT id, party_id, movement_date, invoice_number, notes, status
+    `SELECT id, party_id, movement_date, invoice_number, notes, status, row_version AS rev
        FROM sale_records WHERE id = $id`,
     { id: txnGroup },
   )
@@ -2690,7 +2711,7 @@ export function getSaleEditDetail(txnGroup: string): SaleEditDetail | null {
 
 export function getWastageEditDetail(txnGroup: string): WastageEditDetail | null {
   const header = get<Omit<WastageEditDetail, 'lines'>>(
-    `SELECT id, movement_date, reason, invoice_number, notes, status
+    `SELECT id, movement_date, reason, invoice_number, notes, status, row_version AS rev
        FROM wastage_records WHERE id = $id`,
     { id: txnGroup },
   )
@@ -2726,7 +2747,8 @@ export function listSales(filters: StockFilters & { uid?: number } = {}): SaleSu
             CASE
               WHEN (julianday(datetime('now')) - julianday(sr.created_at)) <= 3 THEN 1
               ELSE 0
-            END AS within_edit_window
+            END AS within_edit_window,
+            sr.row_version AS rev
        FROM sale_records sr
        LEFT JOIN parties pt ON pt.id = sr.party_id
        LEFT JOIN users u ON u.id = sr.created_by_user_id
@@ -2752,6 +2774,8 @@ export interface WastageSummaryRow {
   created_by_username: string | null
   editable: boolean
   within_edit_window: boolean
+  /** Optimistic-concurrency token: echo this back as `rev` when editing. */
+  rev: number
 }
 
 export function listWastage(filters: StockFilters & { uid?: number } = {}): WastageSummaryRow[] {
@@ -2780,7 +2804,8 @@ export function listWastage(filters: StockFilters & { uid?: number } = {}): Wast
             CASE
               WHEN (julianday(datetime('now')) - julianday(wr.created_at)) <= 3 THEN 1
               ELSE 0
-            END AS within_edit_window
+            END AS within_edit_window,
+            wr.row_version AS rev
        FROM wastage_records wr
        LEFT JOIN users u ON u.id = wr.created_by_user_id
        ${where.length ? 'WHERE ' + where.join(' AND ') : ''}

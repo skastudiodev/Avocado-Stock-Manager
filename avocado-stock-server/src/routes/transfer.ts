@@ -282,16 +282,20 @@ export async function transferRoutes(app: FastifyInstance) {
           notes: { type: ['string', 'null'] },
           vehicle_no: { type: 'string', minLength: 1 },
           driver_name: { type: ['string', 'null'] },
+          // Optimistic-concurrency token from GET /api/transfer/note/:id.
+          rev: { type: ['integer', 'null'] },
         },
       },
     },
   }, async (req, reply) => {
     const authReq = req as any;
+    const body = req.body as UpdateTransferNoteInput & { rev?: number | null };
     const result = updateTransferNote(
       noteIdOf(req),
-      req.body as UpdateTransferNoteInput,
+      body,
       authReq.user.id,
       authReq.user.role,
+      body.rev ?? null,
     );
     if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });

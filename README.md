@@ -91,16 +91,16 @@ bash setup-linux.sh    # installs Node, build tools, PM2, .env, PM2 startup
 
 - This repo’s default branch is **`master`** (not `main`).
 - The **client** and **server** are separate git projects; the one‑command installers handle cloning just the `avocado-stock-server` subtree.
-- Releases are published from a `v*` tag (current release: **`v1.2.3`**). GitHub Actions build both Windows `.exe` installers, publish them to the tag's release and rewrite the `latest.json` update manifest.
+- Releases are published from a `v*` tag (current release: **`v1.2.4`**). GitHub Actions build both Windows `.exe` installers, publish them to the tag's release and rewrite the `latest.json` update manifest.
 - Client, server and gateway/tray always share one version. Bump them together before tagging:
 
   ```bash
-  npm version 1.2.3 --no-git-tag-version
-  npm --prefix avocado-stock-server version 1.2.3 --no-git-tag-version
-  npm --prefix avocado-stock-server/tray version 1.2.3 --no-git-tag-version
+  npm version 1.2.4 --no-git-tag-version
+  npm --prefix avocado-stock-server version 1.2.4 --no-git-tag-version
+  npm --prefix avocado-stock-server/tray version 1.2.4 --no-git-tag-version
   # plus the duplicated version in avocado-stock-server/electron-builder.server.json
-  node scripts/check-versions.cjs --tag v1.2.3   # CI runs this too
-  git tag v1.2.3 && git push origin v1.2.3
+  node scripts/check-versions.cjs --tag v1.2.4   # CI runs this too
+  git tag v1.2.4 && git push origin v1.2.4
   ```
 
 ## Need help?

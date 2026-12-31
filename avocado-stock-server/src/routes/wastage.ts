@@ -38,6 +38,8 @@ const editWastageSchema = z.object({
   reason: z.enum(['RIPENING', 'DAMAGED', 'TRANSIT', 'QC', 'OTHER']),
   invoice_number: z.string().nullable().optional(),
   notes: z.string().nullable().optional(),
+  /** Optimistic-concurrency token from GET /api/wastage/:id (optional). */
+  rev: z.number().int().nonnegative().nullable().optional(),
 });
 
 export async function wastageRoutes(app: FastifyInstance) {
@@ -144,19 +146,23 @@ export async function wastageRoutes(app: FastifyInstance) {
       input.notes ?? null,
       authReq.user.id,
       authReq.user.role,
+      input.rev ?? null,
     );
     if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });
   });
 
   // DELETE /api/wastage/:id (void - 3-day window)
+  // Pass ?rev=N to make the void fail loudly if someone else changed the record.
   app.delete('/api/wastage/:id', {
     preHandler: [authenticate, operatorOrAdmin],
   }, async (req, reply) => {
     const txnGroup = (req.params as any).id;
     const authReq = req as any;
+    const q = req.query as { rev?: string };
+    const rev = q.rev !== undefined && q.rev !== '' ? Number(q.rev) : null;
 
-    const result = voidWastage(txnGroup, authReq.user.id, authReq.user.role);
+    const result = voidWastage(txnGroup, authReq.user.id, authReq.user.role, rev);
     if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });
   });

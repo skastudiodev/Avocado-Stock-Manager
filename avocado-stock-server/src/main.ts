@@ -27,8 +27,13 @@ import { backupRoutes } from './routes/backups.js';
 import { versionRoutes } from './routes/version.js';
 import { startPowerGuard } from './services/powerGuard.js';
 import { startUpdateGuard } from './services/updateGuard.js';
+import { finalizePendingUpdate } from './services/autoUpdater.js';
 import { cleanupExpiredTransferNotePhotos } from './services/transfer-notes.js';
 import { advertiseServer } from './services/mdns.js';
+import { getDataVersion, changesSince, subscribeChanges, listPresence } from './services/sync.js';
+import type { ChangeEvent } from './services/sync.js';
+import { classifyError } from './services/errors.js';
+import type { ClassifiedError } from './services/errors.js';
 import {
   clearGatewayState,
   readGatewayState,
@@ -64,6 +69,11 @@ async function main() {
   }
 
   // ---------------------------------------------------------------- startup lock
+  // If the previous boot handed the machine to a self-update installer, decide
+  // here whether that installer actually replaced the code (and log success or
+  // failure into update.state.json) before clearing the marker.
+  finalizePendingUpdate();
+
   // A stale state file (recorded PID no longer alive) is simply overwritten.
   const existing = readGatewayState(config.stateFile);
   if (statePidAlive(existing) && existing!.pid !== process.pid) {
@@ -113,16 +123,82 @@ async function main() {
   // which would re-run the whole schema + migration block.
   app.decorate('db', getDb());
 
-  // Global error handler
+  // Global error handler — map our domain errors to friendly HTTP codes.
+  // LedgerError (business rule): 400 for invalid state, 409 for conflict.
+  // Validation errors: 400 with readable field description.
+  // Everything else: 500, but hide internal details from the operator.
   app.setErrorHandler((error, req, reply) => {
-    console.error('[ERROR]', error);
-    reply.code(500).send({ ok: false, error: 'Internal server error' });
+    const classified = classifyError(error);
+    console.error('[ERROR]', classified.internal ? error : classified.error);
+    reply.code(classified.status).send({ ok: false, error: classified.error });
   });
 
   // Health check — includes the version so clients can compare and warn.
   // This must never touch the DB: the installer and the gateway supervisor both
   // treat a non-200 /health as "server is down".
   app.get('/health', async () => healthPayload());
+
+  // ----------------------------------------------------------------------
+  // Live sync — the multi-user half.
+  // GET /api/events      : SSE push. Every committed change is broadcast here.
+  // GET /api/changes?since: same answer over plain JSON, for clients whose SSE
+  //                         connection dropped. Both are the "tell me when the
+  //                         data changed" primitive the rest of the app uses.
+  // All other endpoints set X-Data-Version so any fetch can learn the version
+  // and decide whether its screen is stale.
+  // ----------------------------------------------------------------------
+  app.get('/api/events', (req, reply) => {
+    reply.raw.writeHead(200, {
+      'Content-Type': 'text/event-stream',
+      'Cache-Control': 'no-cache, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no',
+    });
+    reply.raw.write('retry: 3000\n\n');
+
+    const send = (event: ChangeEvent) => {
+      try {
+        reply.raw.write(`data: ${JSON.stringify(event)}\n\n`);
+      } catch {
+        // socket closed
+      }
+    };
+    const off = subscribeChanges(send);
+    reply.raw.on('close', off);
+
+    // Heartbeat so proxies and the browser know the stream is alive even when
+    // nothing has changed for a while.
+    const heartbeat = setInterval(() => {
+      try {
+        reply.raw.write(`: ping\n\n`);
+      } catch {
+        clearInterval(heartbeat);
+        off();
+      }
+    }, 25000);
+    heartbeat.unref?.();
+
+    // 60s max idle is plenty for a LAN; if the client needs more it reconnects
+    // and catches up via /api/changes?since=N.
+    setTimeout(() => {
+      clearInterval(heartbeat);
+      off();
+      try { reply.raw.end(); } catch { /* closed */ }
+    }, 60000).unref?.();
+  });
+
+  // Catch-up endpoint for a reconnecting client: every change after `since`,
+  // plus the current version so it can store the watermark.
+  app.get('/api/changes', async (req) => {
+    const since = Number((req.query as { since?: string }).since ?? 0);
+    return { ok: true, data: { version: getDataVersion(), changes: changesSince(Number.isFinite(since) ? since : 0) } };
+  });
+
+  // Presence: who is on this database right now. A background request every
+  // ~30s keeps this current without any client work.
+  app.get('/api/presence', async (req) => {
+    return { ok: true, data: listPresence() };
+  });
 
   // Register routes
   await app.register(authRoutes);
@@ -175,8 +251,14 @@ async function main() {
   // OS shutdown, so operators know the server is about to go offline.
   const stopPowerGuard = startPowerGuard();
 
-  // Update guard: detects if a newer version is published, logs WARN, shows toast.
-  const stopUpdateGuard = startUpdateGuard();
+  // Update guard: detects a newer published version and, unless AUTO_UPDATE=off,
+  // downloads the installer, backs up the database, runs the installer silently
+  // and asks THIS process to shut down so the new build can take over.
+  const stopUpdateGuard = startUpdateGuard((reason) => {
+    // onExit is declared below in this same scope; this callback only ever runs
+    // after that assignment, during a poll or an operator trigger.
+    onExit(reason);
+  });
 
   // --------------------------------------------------------- graceful shutdown
   // The gateway/service needs this to be prompt and clean: a hard kill leaves

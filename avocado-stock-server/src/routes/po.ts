@@ -37,7 +37,10 @@ const poReceivingSchema = z.object({
   movement_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   invoice_number: z.string().nullable().optional(),
 });
-const poReceivingCorrectionSchema = poReceivingSchema.omit({ po_id: true });
+const poReceivingCorrectionSchema = poReceivingSchema.omit({ po_id: true }).extend({
+  /** Optimistic-concurrency token from GET /api/po/list (optional). */
+  rev: z.number().int().nonnegative().nullable().optional(),
+});
 
 const poGrnSchema = z.object({
   po_id: z.number().int().positive(),
@@ -54,6 +57,8 @@ const poEditSchema = z.object({
   party_id: z.number().int().positive(),
   lines: z.array(poDispatchLineSchema).min(1),
   movement_date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  /** Optimistic-concurrency token from GET /api/po/list (optional). */
+  rev: z.number().int().nonnegative().nullable().optional(),
 });
 
 const grnDifferenceSchema = z.object({
@@ -202,7 +207,7 @@ export async function poRoutes(app: FastifyInstance) {
     const poId = Number((req.params as any).id);
     const input = poReceivingCorrectionSchema.parse(req.body);
     const authReq = req as any;
-    const result = editPoReceiving(poId, input, authReq.user.id, authReq.user.role);
+    const result = editPoReceiving(poId, input, authReq.user.id, authReq.user.role, input.rev ?? null);
     if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });
   });
@@ -220,7 +225,7 @@ export async function poRoutes(app: FastifyInstance) {
     const poId = Number((req.params as any).id);
     const input = poEditSchema.parse(req.body);
     const authReq = req as any;
-    const result = editDispatchedPo(poId, input, authReq.user.id, authReq.user.role);
+    const result = editDispatchedPo(poId, input, authReq.user.id, authReq.user.role, input.rev ?? null);
     if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });
   });
@@ -255,7 +260,7 @@ export async function poRoutes(app: FastifyInstance) {
     const poId = Number((req.params as any).id);
     const input = poReceivingCorrectionSchema.parse(req.body);
     const authReq = req as any;
-    const result = editPoReceiving(poId, input, authReq.user.id, authReq.user.role);
+    const result = editPoReceiving(poId, input, authReq.user.id, authReq.user.role, input.rev ?? null);
     if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
     return reply.send({ ok: true, data: result });
   });

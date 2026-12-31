@@ -233,6 +233,11 @@ export interface MtPurchaseOrder {
   /** Unresolved GRN-vs-Receiving variance still awaiting accept / wastage. */
   pending_difference_pcs?: number
   differences?: PoGrnDifference[]
+  /**
+   * Optimistic-concurrency token. Every edit sends this back as `rev`; if the
+   * row changed underneath us the server answers 409 instead of overwriting.
+   */
+  rev?: number
   // Joined display fields
   brand_name?: string
   container_code?: string
@@ -387,6 +392,8 @@ export interface UpdateTransferNoteInput {
 
 export interface TransferNote {
   id: number
+  /** Optimistic-concurrency token; send it back as `rev` when editing a note. */
+  rev?: number
   note_no: string
   from_branch_id: number
   from_storage_id: number

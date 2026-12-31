@@ -24,7 +24,7 @@
 import { writeFileSync, mkdirSync, existsSync, unlinkSync } from 'fs';
 import path from 'path';
 import {
-  all, get, run, transact, getDbFilePath,
+  all, get, run, transact, mutate, bumpRowVersion, getDbFilePath,
 } from '../db/database.js';
 import { createBackupSafe } from '../db/backup.js';
 import { LedgerError, roundPcs, applyDelta, getInventoryById, insertMovement } from './ledger.js';
@@ -156,7 +156,7 @@ function refreshNoteHold(note_id: number): number {
 
 export function createTransferNote(input: CreateTransferNoteInput, userId?: number): TransferNoteCreateResult {
   const backup = createBackupSafe('before-transfer-note');
-  return transact(() => {
+  return mutate(userId, 'transfer', 'Transfer note created', () => {
     if (!input.vehicle_no || !input.vehicle_no.trim()) {
       throw new LedgerError('Vehicle number is required to create a transfer note.');
     }
@@ -285,7 +285,7 @@ export function confirmTransferNote(
   role?: string,
 ): ConfirmTransferNoteResult {
   const backup = createBackupSafe('before-transfer-confirm');
-  return transact(() => {
+  return mutate(userId, 'transfer', 'Transfer note confirmed', () => {
     const note = get<TransferNote>(
       `SELECT * FROM transfer_notes WHERE id = $id`,
       { id: input.note_id },
@@ -465,7 +465,7 @@ export function resolveTransferHold(
   role?: string,
 ): ResolveTransferHoldResult {
   const backup = createBackupSafe('before-transfer-hold-resolution');
-  return transact(() => {
+  return mutate(userId, 'transfer', 'Transfer hold settled', () => {
     const note = get<TransferNote>(`SELECT * FROM transfer_notes WHERE id = $id`, { id: note_id });
     if (!note) throw new LedgerError(`Transfer note #${note_id} not found`);
     if (note.status !== 'ON_HOLD') {
@@ -605,13 +605,15 @@ export function updateTransferNote(
   input: UpdateTransferNoteInput,
   userId?: number,
   role?: string,
+  expectedRev?: number | null,
 ): UpdateTransferNoteResult {
   const backup = createBackupSafe('before-transfer-note-edit');
-  return transact(() => {
+  return mutate(userId, 'transfer', 'Transfer note edited', () => {
     const note = get<TransferNote>(`SELECT * FROM transfer_notes WHERE id = $id`, { id: note_id });
     if (!note) throw new LedgerError(`Transfer note #${note_id} not found`);
     if (note.status === 'CANCELLED') throw new LedgerError('Transfer note is cancelled.');
     canMutateNote(note, userId, role, 'edit');
+    bumpRowVersion('transfer_notes', note_id, expectedRev, `transfer note ${note.note_no}`);
 
     run(
       `UPDATE transfer_notes
@@ -643,7 +645,7 @@ export function cancelTransferNote(
   reason?: string,
 ): CancelTransferNoteResult {
   const backup = createBackupSafe('before-transfer-note-cancel');
-  return transact(() => {
+  return mutate(userId, 'transfer', 'Transfer note cancelled', () => {
     const note = get<TransferNote>(`SELECT * FROM transfer_notes WHERE id = $id`, { id: note_id });
     if (!note) throw new LedgerError(`Transfer note #${note_id} not found`);
     if (note.status === 'CANCELLED') throw new LedgerError('Transfer note is already cancelled.');
@@ -861,7 +863,7 @@ export function deleteTransferNotePhoto(
 // ---------------------------------------------------------------------------
 
 const NOTE_SELECT = `
-  SELECT tn.*, fb.name AS from_branch_name, sl1.name AS from_storage_name,
+  SELECT tn.*, tn.row_version AS rev, fb.name AS from_branch_name, sl1.name AS from_storage_name,
          tb.name AS to_branch_name, sl2.name AS to_storage_name,
          cu.username AS created_by_username,
          ru.username AS resolved_by_username
