@@ -43,8 +43,15 @@ jobs:
       - name: Build renderer
         run: npm run build:renderer
 
-      - name: Build Electron
+      - name: Build Electron (also regenerates build/icon.ico)
         run: npm run build:electron
+
+      # electron-builder's Go helper validates the icon during packaging and
+      # fails with the cryptic "image build/icon.ico shas unknown format"
+      # (ERR_ICON_UNKNOWN_FORMAT). Fail fast here with a readable message.
+      - name: Validate Windows installer icon
+        shell: bash
+        run: node scripts/check-icons.cjs build/icon.ico
 
       - name: Package client with electron-builder
         run: npm run dist
@@ -115,6 +122,13 @@ jobs:
           EOF
           node .native-check.cjs || (npm rebuild better-sqlite3 bcrypt && node .native-check.cjs)
           rm -f .native-check.cjs
+
+      # electron-builder reads win.icon + nsis.installerIcon during packaging and
+      # aborts with "image ... shas unknown format" if the ICO header/frames are
+      # invalid. Check it before the (slow) staging + packaging pipeline.
+      - name: Validate server installer icon
+        shell: bash
+        run: node scripts/check-icons.cjs avocado-stock-server/tray/assets/tray-icon.ico
 
       - name: Build API, stage runtime, stage deps, build tray, package installer
         working-directory: ./avocado-stock-server

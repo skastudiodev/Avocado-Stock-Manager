@@ -76,10 +76,13 @@ async function main() {
   }
 
   // Assemble ICO: header + directory entries + frame data
+  // ICONDIR.Reserved MUST be 0 (ICONDIR.Type = 1 for icons). electron-builder's
+  // app-builder Go binary validates it and bails out with
+  // "image <file> shas unknown format" (ERR_ICON_UNKNOWN_FORMAT) otherwise.
   const count = frames.length;
   let offset = HEADER_SIZE + count * ENTRY_SIZE;
   const ico = Buffer.alloc(HEADER_SIZE);
-  ico.writeUInt16LE(1, 0);   // reserved
+  ico.writeUInt16LE(0, 0);   // reserved (must be zero)
   ico.writeUInt16LE(1, 2);   // type icon
   ico.writeUInt16LE(count, 4);
 
@@ -97,7 +100,21 @@ async function main() {
     return entry;
   });
   const dataBlocks = frames.map((f) => f.data);
-  fs.writeFileSync(OUT, Buffer.concat([ico, ...entries, ...dataBlocks]));
+  const out = Buffer.concat([ico, ...entries, ...dataBlocks]);
+  fs.writeFileSync(OUT, out);
+
+  // Fail loudly here instead of deep inside electron-builder's packaging step,
+  // where the same problem surfaces as the cryptic
+  // "image <...> shas unknown format" (ERR_ICON_UNKNOWN_FORMAT).
+  if (out.readUInt16LE(0) !== 0 || out.readUInt16LE(2) !== 1) {
+    console.error('generated ICO has an invalid ICONDIR header');
+    process.exit(1);
+  }
+  const maxFrame = Math.max(...SIZES);
+  if (maxFrame < 256) {
+    console.error('generated ICO has no 256x256 frame; electron-builder requires one');
+    process.exit(1);
+  }
   console.log('BMP ICO written:', OUT, fs.statSync(OUT).size, 'bytes, sizes:', SIZES.join(','));
 }
 
