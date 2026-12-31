@@ -197,7 +197,7 @@ export default function UsersManagement({
   }
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="w-full space-y-4">
       <div className="flex items-center justify-between">
         <h2 className="text-lg font-bold text-avocado-950">User Management</h2>
         <Button variant="primary" onClick={openCreateModal}>+ Add User</Button>

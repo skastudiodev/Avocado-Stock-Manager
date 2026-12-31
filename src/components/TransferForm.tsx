@@ -17,8 +17,8 @@
 import { useEffect, useMemo, useState } from 'react'
 import { call, today } from '../lib/api'
 import {
-  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, StatCard, Table, TextArea,
-  useAsyncAction, useReload, useToast,
+  Badge, Button, Card, EmptyState, Field, Input, Modal, PagerFooter, SearchInput, Select, StatCard, Table, TextArea,
+  useAsyncAction, usePager, useReload, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
@@ -123,6 +123,9 @@ export default function TransferForm({
   const [notes, setNotes] = useState('')
   const [vehicleNo, setVehicleNo] = useState('')
   const [driverName, setDriverName] = useState('')
+  const [openNoteSearch, setOpenNoteSearch] = useState('')
+  const [allNoteSearch, setAllNoteSearch] = useState('')
+  const [showLotList, setShowLotList] = useState(true)
 
   // ---- multi-select lots: inventoryId -> qty string ('' = full balance)
   const [selected, setSelected] = useState<Map<number, string>>(new Map())
@@ -235,7 +238,7 @@ export default function TransferForm({
 
   const totalPcs = entries.reduce((s, e) => s + (e.pcs > 0 ? e.pcs : 0), 0)
   const anyInvalid = entries.some((e) => !e.valid)
-  const canCreate = entries.length > 0 && !anyInvalid && !!toBranch && !!toStorage && !!branchId
+  const canCreate = entries.length > 0 && !anyInvalid && !!toBranch && !!toStorage && !!branchId && vehicleNo.trim().length > 0
 
   // A note's lots must all sit in one source storage — derive it from the picks.
   const sourceStorageId = useMemo(() => {
@@ -276,7 +279,7 @@ export default function TransferForm({
 
   async function createNote() {
     if (!canCreate) {
-      toast('error', 'Select one or more lots, set quantities, and choose the destination.')
+      toast('error', 'Select one or more lots, set quantities, choose the destination, and enter the vehicle number.')
       return
     }
     if (sourceStorageId == null) {
@@ -521,9 +524,12 @@ export default function TransferForm({
   )
 
   const openNotes = (transferNotes ?? []).filter((n) => n.status === 'IN_TRANSIT' || n.status === 'ON_HOLD')
+  const openNotePager = usePager(openNotes, 8)
+  const allNotePager = usePager(transferNotes ?? [], 10)
+  const lotPager = usePager(rows, 12)
 
   return (
-    <div className="mx-auto max-w-6xl space-y-4">
+    <div className="w-full space-y-4">
       <h2 className="text-lg font-bold text-avocado-950">Branch & Storage Transfers</h2>
 
       {/* ---------------- In-transit strip ---------------- */}
@@ -583,57 +589,75 @@ export default function TransferForm({
 
         <div className="mt-3">
           {rows.length ? (
-            <Table headers={['', 'Brand', 'Container', 'Count', 'Branch / Storage', 'Available', 'Move qty']}>
-              {rows.map((r) => {
-                const on = selected.has(r.id)
-                const qtyVal = selected.get(r.id) ?? ''
-                const unit = lotUnit(r)
-                return (
-                  <tr key={r.id} className={on ? 'bg-avocado-50' : 'hover:bg-slate-50'}>
-                    <td className="px-3 py-2">
-                      <input
-                        type="checkbox"
-                        checked={on}
-                        onChange={(e) => toggle(r.id, e.target.checked)}
-                        className="size-4 accent-avocado-600"
-                      />
-                    </td>
-                    <td className="px-3 py-2">{r.brand_name}</td>
-                    <td className="px-3 py-2 font-mono text-xs">{r.container_code}</td>
-                    <td className="px-3 py-2">
-                      {r.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : r.count_code}
-                    </td>
-                    <td className="px-3 py-2 text-xs">{r.branch_code} · {r.storage_name}</td>
-                    <td className="px-3 py-2 text-xs text-slate-600">
-                      {fmtPcs(r.qty_pcs)} pcs
-                      {r.pack_type === 'BOX_4KG' && ` · ${fmtDec(piecesTo4kgBoxes(r.qty_pcs, r.count_code))} bx`}
-                      {r.pack_type === 'CRATE_10KG' && ` · ${fmtDec(piecesTo10kgCrates(r.qty_pcs, r.count_code))} cr`}
-                    </td>
-                    <td className="px-3 py-2">
-                      <div className="flex items-center gap-1.5">
-                        <Input
-                          type="number"
-                          min="1"
-                          max={lotMax(r)}
-                          placeholder={String(lotMax(r))}
-                          value={on ? (qtyVal === '' ? '' : qtyVal) : ''}
-                          disabled={!on}
-                          onChange={(e) => setQty(r.id, e.target.value)}
-                          className="w-24"
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-slate-500">
+                {rows.length} source lot{rows.length === 1 ? '' : 's'}
+              </span>
+              <Button variant="ghost" size="sm" onClick={() => setShowLotList((v) => !v)}>
+                {showLotList ? '▲ Collapse lots' : '▼ Expand lots'}
+              </Button>
+            </div>
+          ) : null}
+          {showLotList && rows.length ? (
+            <>
+              <Table headers={['', 'Brand', 'Container', 'Count', 'Branch / Storage', 'Available', 'Move qty']}>
+                {lotPager.visible.map((r) => {
+                  const on = selected.has(r.id)
+                  const qtyVal = selected.get(r.id) ?? ''
+                  const unit = lotUnit(r)
+                  return (
+                    <tr key={r.id} className={on ? 'bg-avocado-50' : 'hover:bg-slate-50'}>
+                      <td className="px-3 py-2">
+                        <input
+                          type="checkbox"
+                          checked={on}
+                          onChange={(e) => toggle(r.id, e.target.checked)}
+                          className="size-4 accent-avocado-600"
                         />
-                        <span className="w-20 shrink-0 text-[11px] text-slate-500">{unit.label}</span>
-                      </div>
-                      {on && qtyVal !== '' && (
-                        <div className="mt-1 text-[11px] text-slate-500">
-                          = {fmtPcs(Math.round((parseInt(qtyVal, 10) || 0) * unit.per))} pcs
+                      </td>
+                      <td className="px-3 py-2">{r.brand_name}</td>
+                      <td className="px-3 py-2 font-mono text-xs">{r.container_code}</td>
+                      <td className="px-3 py-2">
+                        {r.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : r.count_code}
+                      </td>
+                      <td className="px-3 py-2 text-xs">{r.branch_code} · {r.storage_name}</td>
+                      <td className="px-3 py-2 text-xs text-slate-600">
+                        {fmtPcs(r.qty_pcs)} pcs
+                        {r.pack_type === 'BOX_4KG' && ` · ${fmtDec(piecesTo4kgBoxes(r.qty_pcs, r.count_code))} bx`}
+                        {r.pack_type === 'CRATE_10KG' && ` · ${fmtDec(piecesTo10kgCrates(r.qty_pcs, r.count_code))} cr`}
+                      </td>
+                      <td className="px-3 py-2">
+                        <div className="flex items-center gap-1.5">
+                          <Input
+                            type="number"
+                            min="1"
+                            max={lotMax(r)}
+                            placeholder={String(lotMax(r))}
+                            value={on ? (qtyVal === '' ? '' : qtyVal) : ''}
+                            disabled={!on}
+                            onChange={(e) => setQty(r.id, e.target.value)}
+                            className="w-24"
+                          />
+                          <span className="w-20 shrink-0 text-[11px] text-slate-500">{unit.label}</span>
                         </div>
-                      )}
-                    </td>
-                  </tr>
-                )
-              })}
-            </Table>
-          ) : (
+                        {on && qtyVal !== '' && (
+                          <div className="mt-1 text-[11px] text-slate-500">
+                            = {fmtPcs(Math.round((parseInt(qtyVal, 10) || 0) * unit.per))} pcs
+                          </div>
+                        )}
+                      </td>
+                    </tr>
+                  )
+                })}
+              </Table>
+              <PagerFooter
+                total={lotPager.total}
+                shown={lotPager.visible.length}
+                expanded={lotPager.expanded}
+                onToggle={lotPager.toggle}
+              />
+            </>
+          ) : showLotList && (
             <EmptyState message="No stock matches — record an import first, or widen the filters." />
           )}
         </div>
@@ -678,7 +702,7 @@ export default function TransferForm({
             <Field label="Transfer date">
               <Input type="date" value={date} onChange={(e) => setDate(e.target.value)} />
             </Field>
-            <Field label="Vehicle No">
+            <Field label="Vehicle No" required hint="Required — the vehicle moves the goods.">
               <Input value={vehicleNo} onChange={(e) => setVehicleNo(e.target.value)} placeholder="e.g. MH01AB1234" />
             </Field>
             <Field label="Driver Name">
@@ -709,10 +733,15 @@ export default function TransferForm({
       )}
 
       {/* ---------------- Open notes: in transit / on hold ---------------- */}
-      <Card title="Open transfer notes (in transit & on hold)">
-        {openNotes.length ? (
+      <Card
+        title={`Open transfer notes (${openNotes.length})`}
+        collapsible
+        defaultOpen
+      >
+        {openNotePager.total ? (
+          <>
           <Table headers={['Note', 'Date', 'From → To', 'Status', 'Sent', 'Received', 'On hold', 'Actions']}>
-            {openNotes.map((n) => {
+            {openNotePager.visible.map((n) => {
               const sent = n.lines.reduce((s: number, l: TransferNoteLine) => s + l.sent_pcs, 0)
               const received = n.lines.reduce((s: number, l: TransferNoteLine) => s + (l.received_pcs ?? 0), 0)
               return (
@@ -756,16 +785,28 @@ export default function TransferForm({
               )
             })}
           </Table>
+          <PagerFooter
+            total={openNotePager.total}
+            shown={openNotePager.visible.length}
+            expanded={openNotePager.expanded}
+            onToggle={openNotePager.toggle}
+          />
+          </>
         ) : (
           <EmptyState message="No open transfer notes — create one above to send stock to another branch." />
         )}
       </Card>
 
       {/* ---------------- All notes ---------------- */}
-      <Card title="All transfer notes">
-        {transferNotes?.length ? (
+      <Card
+        title={`All transfer notes (${allNotePager.total})`}
+        collapsible
+        defaultOpen={false}
+      >
+        {allNotePager.total ? (
+          <>
           <Table headers={['Note', 'Date', 'From → To', 'Status', 'Received by', 'Settled', 'Actions']}>
-            {transferNotes.map((n) => (
+            {allNotePager.visible.map((n) => (
               <tr key={n.id} className="hover:bg-slate-50">
                 <td className="px-3 py-2 font-mono text-xs font-semibold text-avocado-800">{n.note_no}</td>
                 <td className="px-3 py-2 text-xs">{n.movement_date}</td>
@@ -792,6 +833,13 @@ export default function TransferForm({
               </tr>
             ))}
           </Table>
+          <PagerFooter
+            total={allNotePager.total}
+            shown={allNotePager.visible.length}
+            expanded={allNotePager.expanded}
+            onToggle={allNotePager.toggle}
+          />
+          </>
         ) : (
           <EmptyState message="No transfer notes yet." />
         )}

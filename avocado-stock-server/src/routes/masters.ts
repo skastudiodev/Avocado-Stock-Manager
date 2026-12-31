@@ -4,7 +4,7 @@
 
 import { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { authenticate, anyAuth, operatorOrAdmin } from '../middleware/auth.js';
+import { authenticate, adminOnly, anyAuth, operatorOrAdmin } from '../middleware/auth.js';
 import { getDb } from '../db/database.js';
 import { isValidCountCode } from '../services/conversions.js';
 import type { Brand, Branch, StorageLocation, Party, Channel, CountSize, Container, MasterInput } from '../types/inventory.js';
@@ -59,7 +59,7 @@ export async function mastersRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: brand });
   });
 
-  app.delete('/api/masters/brands/:id', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+  app.delete('/api/masters/brands/:id', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
     const id = Number((req.params as any).id);
     const used = getDb().prepare(`SELECT COUNT(*) AS n FROM containers WHERE brand_id = ?`).get(id) as { n: number };
     if (used.n > 0) return reply.code(400).send({ ok: false, error: 'Brand has containers and cannot be deleted.' });
@@ -95,7 +95,7 @@ export async function mastersRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: branch });
   });
 
-  app.delete('/api/masters/branches/:id', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+  app.delete('/api/masters/branches/:id', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
     const id = Number((req.params as any).id);
     const used = getDb().prepare(
       `SELECT (SELECT COUNT(*) FROM inventory WHERE branch_id = ? AND qty_pcs > 0)
@@ -144,7 +144,7 @@ export async function mastersRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: storage });
   });
 
-  app.delete('/api/masters/storage/:id', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+  app.delete('/api/masters/storage/:id', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
     const id = Number((req.params as any).id);
     const used = getDb().prepare(`SELECT COUNT(*) AS n FROM inventory WHERE storage_location_id = ? AND qty_pcs > 0`).get(id) as { n: number };
     if (used.n > 0) return reply.code(400).send({ ok: false, error: 'Storage location still holds stock.' });
@@ -155,12 +155,28 @@ export async function mastersRoutes(app: FastifyInstance) {
   // ---- Parties ----
   app.get('/api/masters/parties', { preHandler: [authenticate, anyAuth] }, async (req, reply) => {
     const parties = getDb().prepare(
-      `SELECT p.*, db.name AS default_branch_name, lb.name AS last_branch_name
+      `SELECT p.*, db.name AS default_branch_name, lb.name AS last_branch_name,
+              pp.name AS parent_party_name
        FROM parties p
        LEFT JOIN branches db ON db.id = p.default_branch_id
        LEFT JOIN branches lb ON lb.id = p.last_branch_id
+       LEFT JOIN parties pp ON pp.id = p.parent_party_id
       ORDER BY p.name`
     ).all() as Party[];
+    const ids = parties.map((p) => p.id);
+    if (ids.length) {
+      const placeholders = ids.map(() => '?').join(',');
+      const links = getDb().prepare(
+        `SELECT party_id, branch_id FROM party_branches WHERE party_id IN (${placeholders})`
+      ).all(...ids) as Array<{ party_id: number; branch_id: number }>;
+      const byParty = new Map<number, number[]>();
+      for (const link of links) {
+        const list = byParty.get(link.party_id) ?? [];
+        list.push(link.branch_id);
+        byParty.set(link.party_id, list);
+      }
+      for (const party of parties) party.branch_ids = byParty.get(party.id) ?? [];
+    }
     return reply.send({ ok: true, data: parties });
   });
 
@@ -243,9 +259,9 @@ export async function mastersRoutes(app: FastifyInstance) {
 
   app.post('/api/masters/parties', {
     preHandler: [authenticate, operatorOrAdmin],
-    schema: { body: { type: 'object', required: ['name', 'channel'], properties: { name: { type: 'string' }, channel: { type: 'string', enum: ['MT', 'GT', 'TWO_NO'] }, default_branch_id: { type: ['number', 'null'] }, id: { type: 'number' } } } },
+    schema: { body: { type: 'object', required: ['name', 'channel'], properties: { name: { type: 'string' }, channel: { type: 'string', enum: ['MT', 'GT', 'TWO_NO'] }, default_branch_id: { type: ['number', 'null'] }, parent_party_id: { type: ['number', 'null'] }, branch_ids: { type: 'array', items: { type: 'number' } }, id: { type: 'number' } } } },
   }, async (req, reply) => {
-    const input = req.body as MasterInput & { default_branch_id?: number | null };
+    const input = req.body as MasterInput & { default_branch_id?: number | null; parent_party_id?: number | null; branch_ids?: number[] };
     const name = (input.name ?? '').trim();
     const channel = input.channel as Channel | undefined;
     if (!name) return reply.code(400).send({ ok: false, error: 'Party name is required.' });
@@ -253,18 +269,28 @@ export async function mastersRoutes(app: FastifyInstance) {
 
     let partyId = input.id;
     if (partyId) {
-      getDb().prepare(`UPDATE parties SET name = ?, channel = ?, default_branch_id = ? WHERE id = ?`).run(name, channel, input.default_branch_id ?? null, partyId);
+      getDb().prepare(`UPDATE parties SET name = ?, channel = ?, default_branch_id = ?, parent_party_id = ? WHERE id = ?`).run(name, channel, input.default_branch_id ?? null, input.parent_party_id ?? null, partyId);
     } else {
       const dup = getDb().prepare(`SELECT id FROM parties WHERE name = ? COLLATE NOCASE`).get(name);
       if (dup) return reply.code(400).send({ ok: false, error: `Party "${name}" already exists.` });
-      const res = getDb().prepare(`INSERT INTO parties (name, channel, default_branch_id) VALUES (?, ?, ?)`).run(name, channel, input.default_branch_id ?? null);
+      const res = getDb().prepare(`INSERT INTO parties (name, channel, default_branch_id, parent_party_id) VALUES (?, ?, ?, ?)`).run(name, channel, input.default_branch_id ?? null, input.parent_party_id ?? null);
       partyId = Number(res.lastInsertRowid);
+    }
+    // Explicit Modern Trade branch list (multi-branch parties).
+    if (Array.isArray(input.branch_ids)) {
+      const db = getDb();
+      db.prepare(`DELETE FROM party_branches WHERE party_id = ?`).run(partyId);
+      const insert = db.prepare(`INSERT OR IGNORE INTO party_branches (party_id, branch_id) VALUES (?, ?)`);
+      const tx = db.transaction((ids: number[]) => {
+        for (const branchId of ids) insert.run(partyId, branchId);
+      });
+      tx([...new Set(input.branch_ids)]);
     }
     const party = getDb().prepare(`SELECT * FROM parties WHERE id = ?`).get(partyId) as Party;
     return reply.send({ ok: true, data: party });
   });
 
-  app.delete('/api/masters/parties/:id', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+  app.delete('/api/masters/parties/:id', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
     const id = Number((req.params as any).id);
     const used = getDb().prepare(`SELECT COUNT(*) AS n FROM stock_movements WHERE party_id = ?`).get(id) as { n: number };
     if (used.n > 0) return reply.code(400).send({ ok: false, error: 'Party has transaction history and cannot be deleted.' });
@@ -304,6 +330,8 @@ export async function mastersRoutes(app: FastifyInstance) {
   app.get('/api/masters/parties/:id/branches', { preHandler: [authenticate, anyAuth] }, async (req, reply) => {
     const partyId = Number((req.params as any).id);
     const ids = new Set<number>();
+    const explicit = getDb().prepare(`SELECT branch_id FROM party_branches WHERE party_id = ?`).all(partyId) as { branch_id: number }[];
+    for (const row of explicit) ids.add(row.branch_id);
     const party = getDb().prepare(`SELECT default_branch_id, last_branch_id FROM parties WHERE id = ?`).get(partyId) as { default_branch_id: number | null; last_branch_id: number | null } | undefined;
     if (party?.default_branch_id) ids.add(party.default_branch_id);
     if (party?.last_branch_id) ids.add(party.last_branch_id);
@@ -332,7 +360,7 @@ export async function mastersRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: count });
   });
 
-  app.delete('/api/masters/counts/:code', { preHandler: [authenticate, operatorOrAdmin] }, async (req, reply) => {
+  app.delete('/api/masters/counts/:code', { preHandler: [authenticate, adminOnly] }, async (req, reply) => {
     const code = (req.params as any).code;
     if (code === 'MIX') return reply.code(400).send({ ok: false, error: 'MIX cannot be removed.' });
     const used = getDb().prepare(

@@ -11,8 +11,8 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { httpClient } from '../services/httpClient'
 import {
-  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table, TextArea,
-  useAsyncAction, useReload, useToast,
+  Badge, Button, Card, EmptyState, Field, Input, Modal, PagerFooter, SearchInput, Select, Table, TextArea,
+  useAsyncAction, usePager, useReload, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
@@ -53,7 +53,7 @@ export default function WastageForm({
 
   // Recent wastage for the list (with editability)
   const { data: wastageData, refresh: refreshWastage } = useReload<any[]>(
-    () => httpClient.wastage.list({ limit: 50 }).then(r => r.data),
+    () => httpClient.wastage.list({ limit: 500 }).then(r => r.data),
   )
 
   // ---- picking state
@@ -69,6 +69,8 @@ export default function WastageForm({
   const [notes, setNotes] = useState('')
   const [reason, setReason] = useState<WastageReason>('RIPENING')
   const [expandedWastageId, setExpandedWastageId] = useState<string | null>(null)
+  const [wastageSearch, setWastageSearch] = useState('')
+  const [lotSearch, setLotSearch] = useState('')
   const [wastageDetails, setWastageDetails] = useState<Record<string, WastageEditDetail>>({})
   const [editingWastage, setEditingWastage] = useState<WastageEditDetail | null>(null)
   const [editDate, setEditDate] = useState('')
@@ -105,6 +107,30 @@ export default function WastageForm({
       return next.size === selected.size ? selected : next
     })
   }, [lots])
+
+  // Lots the table actually renders: search matches first, then any lot the
+  // operator already ticked, so a search never hides a selected line.
+  const visibleLots = useMemo(() => {
+    const q = lotSearch.trim().toLocaleLowerCase()
+    const matched = !q
+      ? lots
+      : lots.filter((r) =>
+          [r.brand_name, r.container_code, r.count_code, r.storage_name, r.pack_type]
+            .some((value) => String(value ?? '').toLocaleLowerCase().includes(q)),
+        )
+    const picked = lots.filter((r) => lotQtys.has(r.id) && !matched.some((m) => m.id === r.id))
+    return [...picked, ...matched]
+  }, [lots, lotSearch, lotQtys])
+  const lotPager = usePager(visibleLots, 12)
+  const visibleWastage = useMemo(() => {
+    const q = wastageSearch.trim().toLocaleLowerCase()
+    return (wastageData ?? []).filter((w: any) =>
+      !q ||
+      [w.invoice_number, w.reason, w.movement_date, w.notes]
+        .some((value: unknown) => String(value ?? '').toLocaleLowerCase().includes(q)),
+    )
+  }, [wastageData, wastageSearch])
+  const wastagePager = usePager(visibleWastage, 10)
 
   const entries = useMemo(() => {
     const out: Array<{ row: InventoryRow; pcs: number; valid: boolean }> = []
@@ -262,7 +288,7 @@ export default function WastageForm({
   }
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="w-full space-y-4">
       <h2 className="text-lg font-bold text-avocado-950">Wastage Write-off</h2>
 
       <Card title="Wastage">
@@ -307,21 +333,29 @@ export default function WastageForm({
 
         {lots.length > 0 && (
           <div className="mt-4">
-            <div className="mb-2 flex items-center gap-2">
-              <span className="text-sm font-semibold">Pick lots to write off (enter qty in pcs per lot):</span>
-              <Button variant="ghost" size="sm" onClick={() => {
-                const next = new Map<number, string>()
-                lots.forEach(r => next.set(r.id, String(r.qty_pcs)))
-                setLotQtys(next)
-              }}>
-                Select all (full qty)
-              </Button>
-              <Button variant="ghost" size="sm" onClick={() => setLotQtys(new Map())} disabled={lotQtys.size === 0}>
-                Clear
-              </Button>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold">Pick lots to write off (enter qty in pcs per lot):</span>
+                <Button variant="ghost" size="sm" onClick={() => {
+                  const next = new Map<number, string>()
+                  lots.forEach(r => next.set(r.id, String(r.qty_pcs)))
+                  setLotQtys(next)
+                }}>
+                  Select all (full qty)
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setLotQtys(new Map())} disabled={lotQtys.size === 0}>
+                  Clear
+                </Button>
+              </div>
+              <SearchInput
+                value={lotSearch}
+                onChange={setLotSearch}
+                placeholder="Container / brand / count…"
+                className="w-72"
+              />
             </div>
             <Table headers={['', 'Brand', 'Container', 'Count', 'Storage', 'Available (base)', 'Available (pcs)', 'Qty (pcs)']}>
-              {lots.map((r) => {
+              {lotPager.visible.map((r) => {
                 const on = lotQtys.has(r.id)
                 const qtyVal = lotQtys.get(r.id) ?? ''
                 const hasNumericCount = parseCount(r.count_code) !== null
@@ -361,6 +395,12 @@ export default function WastageForm({
                 )
               })}
             </Table>
+            <PagerFooter
+              total={lotPager.total}
+              shown={lotPager.visible.length}
+              expanded={lotPager.expanded}
+              onToggle={lotPager.toggle}
+            />
           </div>
         )}
 
@@ -390,10 +430,22 @@ export default function WastageForm({
       </Card>
 
       {/* Recent Wastage List with 3-day edit indicator */}
-      <Card title="Recent Wastage">
-        {wastageData?.length ? (
+      <Card
+        title={`Recent Wastage (${visibleWastage.length})`}
+        collapsible
+        actions={
+          <SearchInput
+            value={wastageSearch}
+            onChange={setWastageSearch}
+            placeholder="Invoice number / reason…"
+            className="w-72"
+          />
+        }
+      >
+        {visibleWastage.length ? (
+          <>
           <Table headers={['Date', 'Reason', 'Invoice', 'Total pcs', 'Lines', 'Status', '']}>
-            {wastageData.map((w: any) => (
+            {wastagePager.visible.map((w: any) => (
               <Fragment key={w.id}>
                 <tr className="hover:bg-slate-50">
                   <td className="px-3 py-2 text-xs">{w.movement_date}</td>
@@ -451,8 +503,17 @@ export default function WastageForm({
               </Fragment>
             ))}
           </Table>
+          <PagerFooter
+            total={wastagePager.total}
+            shown={wastagePager.visible.length}
+            expanded={wastagePager.expanded}
+            onToggle={wastagePager.toggle}
+          />
+          </>
         ) : (
-          <EmptyState message="No wastage recorded yet." />
+          <EmptyState
+            message={wastageSearch.trim() ? `No wastage matches “${wastageSearch.trim()}”.` : 'No wastage recorded yet.'}
+          />
         )}
       </Card>
 

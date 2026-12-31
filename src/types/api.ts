@@ -5,6 +5,7 @@ import type {
   AvailableContainer, Brand, Branch, BulkTransferInput, Container, CountSize,
   ImportInput, InventoryRow, IpcResult, MasterInput, MtPurchaseOrder, Party, Channel,
   PoDispatchInput, PoLineRow, SaleInput, StockFilters, StockMovement,
+  GrnComponent, GrnResolution,
   StorageLocation,
   TransferHistoryRow, TransferInput, WastageInput,
   TransferNote, TransferNoteLine, TransferNotePhoto, TransferNoteStatus,
@@ -56,6 +57,10 @@ export interface DashboardData {
     total_qc_loss_pcs: number
     open_pos: number
     mix_stock_pcs: number
+    /** Total 4kg boxes on hand (BOX_4KG + MIX_BOX), counted in boxes. */
+    total_boxes: number
+    /** Total 10kg crates on hand (CRATE_10KG + MIX_CRATE), counted in crates. */
+    total_crates: number
   }
   by_branch: Array<{ branch: string; stock_pcs: number }>
   by_brand: Array<{
@@ -106,7 +111,7 @@ export interface StockApi {
   }
   parties: {
     list(): Promise<IpcResult<Party[]>>
-    upsert(input: MasterInput & { default_branch_id?: number | null }): Promise<IpcResult<Party>>
+    upsert(input: MasterInput & { default_branch_id?: number | null; branch_ids?: number[] }): Promise<IpcResult<Party>>
     import(parties: PartyImportRow[]): Promise<IpcResult<PartyImportResult>>
     remove(id: number): Promise<IpcResult<undefined>>
     branchHint(partyId: number): Promise<IpcResult<PartyBranchHint>>
@@ -192,9 +197,41 @@ export interface StockApi {
       movement_date: string
       invoice_number?: string | null
     }): Promise<IpcResult<MutationAck>>
+    /** Step 2 — record our Receiving against a dispatched PO. */
+    receiving(input: {
+      po_id: number
+      received_pcs: number
+      qc_loss_pcs: number
+      returned_pcs: number
+      movement_date: string
+      invoice_number?: string | null
+    }): Promise<IpcResult<MutationAck>>
+    /** Step 3 — record the party's GRN, verified against our Receiving. */
+    grn(input: {
+      po_id: number
+      grn_number?: string | null
+      received_pcs: number
+      qc_loss_pcs: number
+      returned_pcs: number
+      movement_date: string
+    }): Promise<IpcResult<MutationAck & { pending_differences?: number }>>
+    /** Resolve one pending GRN-vs-Receiving difference as Accepted or Wastage. */
+    resolveGrnDifference(poId: number, input: {
+      component: GrnComponent
+      resolution: GrnResolution
+      movement_date: string
+    }): Promise<IpcResult<MutationAck>>
     list(filters: StockFilters): Promise<IpcResult<MtPurchaseOrder[]>>
     lines(poId: number): Promise<IpcResult<PoLineRow[]>>
     update(poId: number, input: PoDispatchInput): Promise<IpcResult<MutationAck>>
+    updateReceiving(poId: number, input: {
+      received_pcs: number
+      qc_loss_pcs: number
+      returned_pcs: number
+      movement_date: string
+      invoice_number?: string | null
+    }): Promise<IpcResult<MutationAck>>
+    deleteReceiving(poId: number): Promise<IpcResult<MutationAck>>
     /** Delete a DISPATCHED PO (not yet GRN'd) and restore its stock. */
     delete(poId: number): Promise<IpcResult<MutationAck & { restoredLines: PoLineRow[] }>>
   }

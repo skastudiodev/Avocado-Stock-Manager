@@ -157,6 +157,9 @@ function refreshNoteHold(note_id: number): number {
 export function createTransferNote(input: CreateTransferNoteInput, userId?: number): TransferNoteCreateResult {
   const backup = createBackupSafe('before-transfer-note');
   return transact(() => {
+    if (!input.vehicle_no || !input.vehicle_no.trim()) {
+      throw new LedgerError('Vehicle number is required to create a transfer note.');
+    }
     // Validate source storage belongs to from_branch
     const srcStorage = get<{ branch_id: number }>(
       `SELECT branch_id FROM storage_locations WHERE id = $id`,

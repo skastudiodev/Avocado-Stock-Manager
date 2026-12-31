@@ -22,6 +22,7 @@ import { authenticate } from '../middleware/auth.js';
 import { anyAuth, operatorOrAdmin } from '../middleware/roleGuard.js';
 import {
   recordBulkTransfer, recordTransfer, transferHistory, listInventory, availableContainers,
+  convertMixPackStock,
 } from '../services/ledger.js';
 import {
   createTransferNote, confirmTransferNote, completeTransferNote, resolveTransferHold,
@@ -174,6 +175,45 @@ export async function transferRoutes(app: FastifyInstance) {
     return reply.send({ ok: true, data: inventory });
   });
 
+  // POST /api/stock/mix-convert — convert MIX stock between pcs and boxes/crates.
+  app.post('/api/stock/mix-convert', {
+    preHandler: [authenticate, operatorOrAdmin],
+    schema: {
+      body: {
+        type: 'object',
+        required: ['inventory_id', 'direction', 'movement_date'],
+        properties: {
+          inventory_id: { type: 'integer' },
+          direction: { type: 'string', enum: ['TO_PACKS', 'TO_PCS'] },
+          pcs_per_pack: { type: ['number', 'null'] },
+          packs: { type: ['number', 'null'] },
+          pcs: { type: ['number', 'null'] },
+          pack_type: { type: 'string', enum: ['MIX_BOX', 'MIX_CRATE'] },
+          movement_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
+          notes: { type: ['string', 'null'] },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const input = req.body as any;
+    const authReq = req as any;
+    const result = convertMixPackStock(
+      {
+        inventory_id: Number(input.inventory_id),
+        direction: input.direction,
+        pcs_per_pack: input.pcs_per_pack == null ? null : Number(input.pcs_per_pack),
+        packs: input.packs == null ? null : Number(input.packs),
+        pcs: input.pcs == null ? null : Number(input.pcs),
+        pack_type: input.pack_type,
+        movement_date: input.movement_date,
+        notes: input.notes ?? null,
+      },
+      authReq.user.id,
+    );
+    if (!result.ok) return reply.code(400).send({ ok: false, error: result.error });
+    return reply.send({ ok: true, data: result });
+  });
+
   // -------- Transfer Note routes --------
 
   // POST /api/transfer/note — create a transfer note (stock goes in transit)
@@ -182,7 +222,7 @@ export async function transferRoutes(app: FastifyInstance) {
     schema: {
       body: {
         type: 'object',
-        required: ['lines', 'from_branch_id', 'from_storage_location_id', 'to_branch_id', 'to_storage_location_id', 'movement_date'],
+        required: ['lines', 'from_branch_id', 'from_storage_location_id', 'to_branch_id', 'to_storage_location_id', 'movement_date', 'vehicle_no'],
         properties: {
           lines: { type: 'array', minItems: 1, items: { type: 'object', required: ['inventory_id', 'qty_pcs'], properties: { inventory_id: { type: 'integer' }, qty_pcs: { type: 'number', minimum: 1 } } } },
           from_branch_id: { type: 'integer' },
@@ -191,7 +231,7 @@ export async function transferRoutes(app: FastifyInstance) {
           to_storage_location_id: { type: 'integer' },
           movement_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
           notes: { type: ['string', 'null'] },
-          vehicle_no: { type: ['string', 'null'] },
+          vehicle_no: { type: 'string', minLength: 1 },
           driver_name: { type: ['string', 'null'] },
         },
       },
@@ -240,7 +280,7 @@ export async function transferRoutes(app: FastifyInstance) {
         properties: {
           movement_date: { type: 'string', pattern: '^\\d{4}-\\d{2}-\\d{2}$' },
           notes: { type: ['string', 'null'] },
-          vehicle_no: { type: ['string', 'null'] },
+          vehicle_no: { type: 'string', minLength: 1 },
           driver_name: { type: ['string', 'null'] },
         },
       },

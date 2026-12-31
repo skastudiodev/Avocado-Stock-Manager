@@ -51,6 +51,11 @@ export function toPieces(
     case 'LOOSE_KG':
     case 'REPACK_MIX':
       return packQty
+    case 'MIX_BOX':
+    case 'MIX_CRATE':
+      // MIX packs have no fixed count — the operator supplies the physical
+      // pcs-per-pack, so this generic conversion must never be used.
+      throw new Error('MIX box/crate stock must be converted with an explicit pcs-per-pack value.')
   }
 }
 
@@ -85,8 +90,8 @@ export function piecesToBaseUnit(
 
 /** Label the base unit for an imported stock lot. Loose/MIX stock remains in pcs. */
 export function baseUnitLabel(packType: PackType): string {
-  if (packType === 'BOX_4KG') return '4kg boxes'
-  if (packType === 'CRATE_10KG') return '10kg crates'
+  if (packType === 'BOX_4KG' || packType === 'MIX_BOX') return '4kg boxes'
+  if (packType === 'CRATE_10KG' || packType === 'MIX_CRATE') return '10kg crates'
   return 'pcs'
 }
 
@@ -181,4 +186,6 @@ export const PACK_TYPE_LABELS: Record<PackType, string> = {
   CRATE_10KG: '10 kg Crate',
   LOOSE_KG: 'Loose / Repacked (pcs)',
   REPACK_MIX: 'Mix return (pcs)',
+  MIX_BOX: 'Mix in boxes',
+  MIX_CRATE: 'Mix in crates',
 }

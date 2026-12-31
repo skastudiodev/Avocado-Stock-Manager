@@ -17,6 +17,8 @@ export interface BranchStockGroup {
   brands: BranchBrandStock[]
   stockPcs: number
   containerCount: number
+  boxBaseQty: number
+  crateBaseQty: number
 }
 
 function summarizeRows(rows: InventoryRow[]) {
@@ -24,15 +26,23 @@ function summarizeRows(rows: InventoryRow[]) {
     stockPcs: rows.reduce((sum, row) => sum + row.qty_pcs, 0),
     containerCount: new Set(rows.map((row) => row.container_id)).size,
     boxBaseQty: rows.reduce(
-      (sum, row) => sum + (row.pack_type === 'BOX_4KG' && parseCount(row.count_code)
-        ? piecesTo4kgBoxes(row.qty_pcs, row.count_code)
-        : 0),
+      (sum, row) => sum + (
+        row.pack_type === 'BOX_4KG' && parseCount(row.count_code)
+          ? piecesTo4kgBoxes(row.qty_pcs, row.count_code)
+          : row.pack_type === 'MIX_BOX'
+            ? row.qty_packs
+            : 0
+      ),
       0,
     ),
     crateBaseQty: rows.reduce(
-      (sum, row) => sum + (row.pack_type === 'CRATE_10KG' && parseCount(row.count_code)
-        ? piecesTo10kgCrates(row.qty_pcs, row.count_code)
-        : 0),
+      (sum, row) => sum + (
+        row.pack_type === 'CRATE_10KG' && parseCount(row.count_code)
+          ? piecesTo10kgCrates(row.qty_pcs, row.count_code)
+          : row.pack_type === 'MIX_CRATE'
+            ? row.qty_packs
+            : 0
+      ),
       0,
     ),
   }

@@ -14,7 +14,9 @@ export type PackType =
   | 'BOX_4KG' // 4 kg box: pcs = boxes * count
   | 'CRATE_10KG' // 10 kg crate: pcs = crates * count * 2.5
   | 'LOOSE_KG' // loose / repacked: pcs entered directly (kg optional)
-  | 'REPACK_MIX' // MIX returns from MT GRN: pcs entered directly
+  | 'REPACK_MIX' // MIX returns from MT Receiving: pcs entered directly
+  | 'MIX_BOX' // MIX stock physically held in boxes (count unknown)
+  | 'MIX_CRATE' // MIX stock physically held in crates (count unknown)
 
 export type MovementType =
   | 'IMPORT'
@@ -32,7 +34,9 @@ export type MovementType =
   | 'ADJUSTMENT'
 
 export type StockStatus = 'ACTIVE' | 'EXHAUSTED'
-export type PoStatus = 'DISPATCHED' | 'RECEIVED'
+export type PoStatus = 'DISPATCHED' | 'RECEIVED' | 'GRN_PENDING' | 'RECONCILED'
+export type GrnComponent = 'ACCEPTED' | 'QC' | 'RETURNED'
+export type GrnResolution = 'ACCEPTED' | 'WASTAGE'
 export type Channel = 'MT' | 'GT' | 'TWO_NO'
 export type StorageType = 'COLD_STORAGE' | 'WAREHOUSE'
 export type WastageReason = 'RIPENING' | 'DAMAGED' | 'TRANSIT' | 'QC' | 'OTHER'
@@ -75,6 +79,11 @@ export interface Party {
   last_branch_id: number | null
   default_branch_name?: string
   last_branch_name?: string
+  /** Legacy branch-specific party may be linked under a shared MT party. */
+  parent_party_id?: number | null
+  parent_party_name?: string | null
+  /** Branches explicitly linked to this party (Modern Trade multi-branch). */
+  branch_ids?: number[]
 }
 
 export interface Container {
@@ -102,6 +111,10 @@ export interface InventoryRow {
   count_code: string
   pack_type: PackType
   qty_pcs: number
+  /** Whole packages held by this lot (MIX stock counted in boxes/crates). */
+  qty_packs: number
+  /** Physical pieces per package when known (null = count unknown, packs only). */
+  pcs_per_pack: number | null
   status: StockStatus
   brand_name?: string
   container_code?: string
@@ -163,6 +176,13 @@ export interface MtPurchaseOrder {
   received_pcs: number
   qc_loss_pcs: number
   returned_pcs: number
+  /** GRN step — what the Modern Trade party raised against this PO. */
+  grn_number: string | null
+  grn_received_pcs: number | null
+  grn_qc_loss_pcs: number | null
+  grn_returned_pcs: number | null
+  grn_recorded_at: string | null
+  grn_reconciled_at: string | null
   status: PoStatus
   created_at: string
   created_by_user_id?: number | null
@@ -171,6 +191,9 @@ export interface MtPurchaseOrder {
   received_modified_at?: string | null
   received_modified_by?: number | null
   grn_date?: string | null
+  /** Unresolved GRN-vs-Receiving variance still awaiting accept / wastage. */
+  pending_difference_pcs?: number
+  differences?: PoGrnDifference[]
   // Joined display fields
   brand_name?: string
   container_code?: string
@@ -283,14 +306,54 @@ export interface PoLineRow {
   movement_date?: string | null
 }
 
-export interface PoReceiptInput {
+/** Step 2 — our Receiving record against a dispatched PO. */
+export interface PoReceivingInput {
   po_id: number
   received_pcs: number
   qc_loss_pcs: number
   returned_pcs: number
   movement_date: string
-  /** Optional Tally invoice number to record at GRN time. */
   invoice_number?: string | null
+}
+
+/** Step 3 — the party's GRN, verified against our Receiving record. */
+export interface PoGrnInput {
+  po_id: number
+  /** The GRN number the Modern Trade party raised against this PO. */
+  grn_number?: string | null
+  received_pcs: number
+  qc_loss_pcs: number
+  returned_pcs: number
+  movement_date: string
+}
+
+/** One GRN-vs-Receiving variance line (unresolved until accepted or wasted). */
+export interface PoGrnDifference {
+  po_id: number
+  component: GrnComponent
+  receiving_pcs: number
+  grn_pcs: number
+  difference_pcs: number
+  resolution: GrnResolution | null
+  resolved_at: string | null
+  resolved_by: number | null
+}
+
+/** Convert MIX stock between pcs and physical boxes / crates. */
+export interface MixPackConversionInput {
+  inventory_id: number
+  /** pcs → packs, or packs → pcs. */
+  direction: 'TO_PACKS' | 'TO_PCS'
+  /** Physical pieces inside one box/crate (required when packs hold unknown pcs). */
+  pcs_per_pack?: number | null
+  /** Packs to convert (direction = TO_PACKS). */
+  packs?: number | null
+  /** Pieces to convert (direction = TO_PCS). */
+  pcs?: number | null
+  /** Target pack type when converting pcs into packs. */
+  pack_type?: 'MIX_BOX' | 'MIX_CRATE'
+  movement_date: string
+  notes?: string | null
 }
 
 /** One line in a multi-line sale. */

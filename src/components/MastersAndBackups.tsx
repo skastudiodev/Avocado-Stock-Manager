@@ -14,6 +14,7 @@ import type { MasterData } from '../services/ledgerService'
 import { CHANNEL_LABELS, linePieces } from '../services/ledgerService'
 import type { BackupInfo, Channel, PartyImportResult, PartyImportRow, ReconcileResult } from '../types/api'
 import type { StorageType, PackType } from '../types/inventory'
+import { useAuth } from '../services/authStore'
 
 type MasterTab = 'brands' | 'branches' | 'storage' | 'parties' | 'counts' | 'backups'
 
@@ -24,6 +25,7 @@ export default function MastersAndBackups({
   masters: MasterData
   onSaved: () => void
 }) {
+  const isAdmin = useAuth((s) => s.user?.role === 'ADMIN')
   const [tab, setTab] = useState<MasterTab>('brands')
 
   const tabs: Array<[MasterTab, string]> = [
@@ -32,11 +34,11 @@ export default function MastersAndBackups({
     ['storage', 'Storage Locations'],
     ['parties', 'Parties'],
     ['counts', 'Count Sizes'],
-    ['backups', 'Backups & Health'],
+    ...(isAdmin ? [['backups', 'Backups & Health'] as [MasterTab, string]] : []),
   ]
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="w-full space-y-4">
       <h2 className="text-lg font-bold text-avocado-950">Masters & Backups</h2>
       <div className="flex flex-wrap gap-2">
         {tabs.map(([t, label]) => (
@@ -52,11 +54,11 @@ export default function MastersAndBackups({
         ))}
       </div>
 
-      {tab === 'brands' && <BrandsTab masters={masters} onSaved={onSaved} />}
-      {tab === 'branches' && <BranchesTab masters={masters} onSaved={onSaved} />}
-      {tab === 'storage' && <StorageTab masters={masters} onSaved={onSaved} />}
-      {tab === 'parties' && <PartiesTab masters={masters} onSaved={onSaved} />}
-      {tab === 'counts' && <CountsTab masters={masters} onSaved={onSaved} />}
+      {tab === 'brands' && <BrandsTab masters={masters} onSaved={onSaved} canDelete={isAdmin} />}
+      {tab === 'branches' && <BranchesTab masters={masters} onSaved={onSaved} canDelete={isAdmin} />}
+      {tab === 'storage' && <StorageTab masters={masters} onSaved={onSaved} canDelete={isAdmin} />}
+      {tab === 'parties' && <PartiesTab masters={masters} onSaved={onSaved} canDelete={isAdmin} />}
+      {tab === 'counts' && <CountsTab masters={masters} onSaved={onSaved} canDelete={isAdmin} />}
       {tab === 'backups' && <BackupsTab />}
     </div>
   )
@@ -66,7 +68,7 @@ export default function MastersAndBackups({
 // Brands
 // ---------------------------------------------------------------------------
 
-function BrandsTab({ masters, onSaved }: { masters: MasterData; onSaved: () => void }) {
+function BrandsTab({ masters, onSaved, canDelete }: { masters: MasterData; onSaved: () => void; canDelete: boolean }) {
   const { busy, run } = useAsyncAction()
   const [editing, setEditing] = useState<{
     id?: number
@@ -150,7 +152,7 @@ function BrandsTab({ masters, onSaved }: { masters: MasterData; onSaved: () => v
             <td className="px-3 py-2 text-xs text-slate-500">{b.created_at?.slice(0, 10)}</td>
             <td className="px-3 py-2 text-right whitespace-nowrap">
               <Button variant="ghost" onClick={() => setEditing({ id: b.id, name: b.name })}>Edit</Button>
-              <Button variant="ghost" onClick={() => remove(b.id, b.name)} disabled={busy}>Delete</Button>
+              {canDelete && <Button variant="ghost" onClick={() => remove(b.id, b.name)} disabled={busy}>Delete</Button>}
             </td>
           </tr>
         ))}
@@ -345,7 +347,7 @@ function BrandsTab({ masters, onSaved }: { masters: MasterData; onSaved: () => v
 // Branches
 // ---------------------------------------------------------------------------
 
-function BranchesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => void }) {
+function BranchesTab({ masters, onSaved, canDelete }: { masters: MasterData; onSaved: () => void; canDelete: boolean }) {
   const { busy, run } = useAsyncAction()
   const [editing, setEditing] = useState<{ id?: number; name: string; code: string } | null>(null)
 
@@ -375,7 +377,7 @@ function BranchesTab({ masters, onSaved }: { masters: MasterData; onSaved: () =>
             <td className="px-3 py-2 font-semibold">{b.name}</td>
             <td className="px-3 py-2 text-right whitespace-nowrap">
               <Button variant="ghost" onClick={() => setEditing({ id: b.id, name: b.name, code: b.code })}>Edit</Button>
-              <Button variant="ghost" onClick={() => remove(b.id, b.name)} disabled={busy}>Delete</Button>
+              {canDelete && <Button variant="ghost" onClick={() => remove(b.id, b.name)} disabled={busy}>Delete</Button>}
             </td>
           </tr>
         ))}
@@ -404,7 +406,7 @@ function BranchesTab({ masters, onSaved }: { masters: MasterData; onSaved: () =>
 // Storage locations
 // ---------------------------------------------------------------------------
 
-function StorageTab({ masters, onSaved }: { masters: MasterData; onSaved: () => void }) {
+function StorageTab({ masters, onSaved, canDelete }: { masters: MasterData; onSaved: () => void; canDelete: boolean }) {
   const { busy, run } = useAsyncAction()
   const [editing, setEditing] = useState<{ id?: number; branch_id: number; name: string; type: StorageType } | null>(null)
 
@@ -452,7 +454,7 @@ function StorageTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
               </td>
               <td className="px-3 py-2 text-right whitespace-nowrap">
                 <Button variant="ghost" onClick={() => setEditing({ id: s.id, branch_id: s.branch_id, name: s.name, type: s.type })}>Edit</Button>
-                <Button variant="ghost" onClick={() => remove(s.id)} disabled={busy}>Delete</Button>
+                {canDelete && <Button variant="ghost" onClick={() => remove(s.id)} disabled={busy}>Delete</Button>}
               </td>
             </tr>
           )
@@ -490,7 +492,7 @@ function StorageTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
 // Parties
 // ---------------------------------------------------------------------------
 
-function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => void }) {
+function PartiesTab({ masters, onSaved, canDelete }: { masters: MasterData; onSaved: () => void; canDelete: boolean }) {
   const { busy, run } = useAsyncAction()
   const [importRows, setImportRows] = useState<PartyImportRow[]>([])
   const [importFileName, setImportFileName] = useState('')
@@ -502,6 +504,7 @@ function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
     name: string
     channel: Channel
     default_branch_id: number | ''
+    branch_ids: number[]
   } | null>(null)
 
   async function save() {
@@ -513,6 +516,7 @@ function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
           name: editing.name.trim(),
           channel: editing.channel,
           default_branch_id: editing.default_branch_id || null,
+          branch_ids: editing.branch_ids,
         }),
       )
       setEditing(null)
@@ -642,7 +646,7 @@ function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
               onChange={(event) => void readImportFile(event)}
             />
           </label>
-          <Button variant="secondary" onClick={() => setEditing({ name: '', channel: 'GT', default_branch_id: '' })}>＋ New party</Button>
+          <Button variant="secondary" onClick={() => setEditing({ name: '', channel: 'GT', default_branch_id: '', branch_ids: [] })}>＋ New party</Button>
         </div>
       }
     >
@@ -685,12 +689,13 @@ function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
                     name: p.name,
                     channel: p.channel,
                     default_branch_id: p.default_branch_id ?? '',
+                    branch_ids: p.branch_ids ?? [],
                   })
                 }
               >
                 Edit
               </Button>
-              <Button variant="ghost" onClick={() => remove(p.id, p.name)} disabled={busy}>Delete</Button>
+              {canDelete && <Button variant="ghost" onClick={() => remove(p.id, p.name)} disabled={busy}>Delete</Button>}
             </td>
           </tr>
         ))}
@@ -715,6 +720,29 @@ function PartiesTab({ masters, onSaved }: { masters: MasterData; onSaved: () => 
                 {masters.branches.map((b) => <option key={b.id} value={b.id}>{b.name} ({b.code})</option>)}
               </Select>
             </Field>
+            <Field label="Branches" hint="Modern Trade parties can operate at multiple branches — tick all that apply.">
+              <div className="grid grid-cols-2 gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                {masters.branches.map((b) => {
+                  const checked = (editing.branch_ids ?? []).includes(b.id)
+                  return (
+                    <label key={b.id} className="flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={(e) => {
+                          const next = new Set(editing.branch_ids ?? [])
+                          if (e.target.checked) next.add(b.id)
+                          else next.delete(b.id)
+                          setEditing({ ...editing, branch_ids: [...next] })
+                        }}
+                        className="size-4 accent-avocado-600"
+                      />
+                      {b.name} ({b.code})
+                    </label>
+                  )
+                })}
+              </div>
+            </Field>
             <div className="flex justify-end gap-2">
               <Button variant="secondary" onClick={() => setEditing(null)}>Cancel</Button>
               <Button onClick={save} disabled={busy}>Save</Button>
@@ -734,7 +762,7 @@ function EmptyNote({ text }: { text: string }) {
 // Count sizes
 // ---------------------------------------------------------------------------
 
-function CountsTab({ masters, onSaved }: { masters: MasterData; onSaved: () => void }) {
+function CountsTab({ masters, onSaved, canDelete }: { masters: MasterData; onSaved: () => void; canDelete: boolean }) {
   const toast = useToast()
   const { busy, run } = useAsyncAction()
   const [code, setCode] = useState('')
@@ -769,7 +797,7 @@ function CountsTab({ masters, onSaved }: { masters: MasterData; onSaved: () => v
             }`}
           >
             {c.is_mix ? 'MIX — unlabelled returns' : `Count ${c.code}`}
-            {!c.is_mix && (
+            {!c.is_mix && canDelete && (
               <button className="text-slate-400 hover:text-red-600" onClick={() => remove(c.code)} disabled={busy} title="Remove">
                 ✕
               </button>

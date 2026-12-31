@@ -357,14 +357,14 @@ export default function DashboardSummary({
       {/* Totals */}
       {t && (
         <div className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-8">
-          <StatCard label="Total stock" value={`${fmtPcs(t.stock_pcs)} pcs`} sub="pieces" />
-          <StatCard label="MIX stock" value={`${fmtPcs(t.mix_stock_pcs)}`} sub="unlabelled MT returns" tone={t.mix_stock_pcs > 0 ? 'warn' : 'default'} />
+          <StatCard label="Boxes" value={fmtDec(t.total_boxes)} sub="4kg boxes on hand" />
+          <StatCard label="Crates" value={fmtDec(t.total_crates)} sub="10kg crates on hand" />
+          <StatCard label="MIX stock" value={`${fmtPcs(t.mix_stock_pcs)} pcs`} sub="unlabelled MT returns" tone={t.mix_stock_pcs > 0 ? 'warn' : 'default'} />
           <StatCard label="Received (all imports)" value={fmtPcs(t.total_received_pcs)} />
           <StatCard label="Sold" value={fmtPcs(t.total_sold_pcs)} tone="good" />
           <StatCard label="Wastage" value={fmtPcs(t.total_wastage_pcs)} tone="bad" />
           <StatCard label="QC loss (GRN)" value={fmtPcs(t.total_qc_loss_pcs)} tone="bad" />
           <StatCard label="Open MT POs" value={t.open_pos} sub="awaiting GRN" tone={t.open_pos > 0 ? 'warn' : 'default'} />
-          <StatCard label="Stock locations" value={t.in_stock_locations} />
         </div>
       )}
 

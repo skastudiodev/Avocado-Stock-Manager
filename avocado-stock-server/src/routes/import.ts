@@ -28,8 +28,15 @@ const importSchema = z.object({
 });
 
 export async function importRoutes(app: FastifyInstance) {
-  app.get('/api/import/receipts', { preHandler: [authenticate, anyAuth] }, async (_req, reply) => {
-    return reply.send({ ok: true, data: listImportReceipts() });
+  // GET /api/import/receipts?search=… — one row per import (receipt); the
+  // client expands a receipt to read its individual lines.
+  app.get('/api/import/receipts', { preHandler: [authenticate, anyAuth] }, async (req, reply) => {
+    const q = req.query as any;
+    const data = listImportReceipts({
+      search: q.search ? String(q.search) : undefined,
+      limit: q.limit ? Number(q.limit) : undefined,
+    });
+    return reply.send({ ok: true, data });
   });
 
   app.get('/api/import/receipts/:id', { preHandler: [authenticate, anyAuth] }, async (req, reply) => {

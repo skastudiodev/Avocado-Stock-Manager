@@ -12,8 +12,8 @@
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { httpClient } from '../services/httpClient'
 import {
-  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table, TextArea,
-  useAsyncAction, useReload, useToast,
+  Badge, Button, Card, EmptyState, Field, Input, Modal, PagerFooter, SearchInput, Select, Table, TextArea,
+  useAsyncAction, usePager, useReload, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
@@ -50,7 +50,7 @@ export default function SalesForm({
 
   // Recent sales for the list (with editability)
   const { data: salesData, refresh: refreshSales } = useReload<any[]>(
-    () => httpClient.sales.list({ limit: 50 }).then(r => r.data),
+    () => httpClient.sales.list({ limit: 500 }).then(r => r.data),
   )
 
   // ---- shared picking state
@@ -67,6 +67,8 @@ export default function SalesForm({
   const [notes, setNotes] = useState('')
   const [autoBranchNote, setAutoBranchNote] = useState('')
   const [expandedSaleId, setExpandedSaleId] = useState<string | null>(null)
+  const [saleSearch, setSaleSearch] = useState('')
+  const [lotSearch, setLotSearch] = useState('')
   const [saleDetails, setSaleDetails] = useState<Record<string, SaleEditDetail>>({})
   const [editingSale, setEditingSale] = useState<SaleEditDetail | null>(null)
   const [editDate, setEditDate] = useState('')
@@ -107,6 +109,30 @@ export default function SalesForm({
       r.branch_id === branchId && (!storageId || r.storage_location_id === storageId),
     )
   }, [recent, branchId, storageId])
+
+  // Lots the table actually renders: search matches first, then any lot the
+  // operator already ticked, so a search never hides a selected line.
+  const visibleLots = useMemo(() => {
+    const q = lotSearch.trim().toLocaleLowerCase()
+    const matched = !q
+      ? lots
+      : lots.filter((r) =>
+          [r.brand_name, r.container_code, r.count_code, r.storage_name, r.pack_type]
+            .some((value) => String(value ?? '').toLocaleLowerCase().includes(q)),
+        )
+    const picked = lots.filter((r) => lotQtys.has(r.id) && !matched.some((m) => m.id === r.id))
+    return [...picked, ...matched]
+  }, [lots, lotSearch, lotQtys])
+  const lotPager = usePager(visibleLots, 12)
+  const visibleSales = useMemo(() => {
+    const q = saleSearch.trim().toLocaleLowerCase()
+    return (salesData ?? []).filter((s: any) =>
+      !q ||
+      [s.invoice_number, s.party_name, s.movement_date, s.notes]
+        .some((value: unknown) => String(value ?? '').toLocaleLowerCase().includes(q)),
+    )
+  }, [salesData, saleSearch])
+  const salePager = usePager(visibleSales, 10)
 
   const editLots = useMemo(() => {
     const byId = new Map((recent ?? []).map((row) => [row.id, row]))
@@ -311,7 +337,7 @@ export default function SalesForm({
   }
 
   return (
-    <div className="mx-auto max-w-5xl space-y-4">
+    <div className="w-full space-y-4">
       <h2 className="text-lg font-bold text-avocado-950">Sales Entry (GT / 2 No. Market)</h2>
 
       <Card title="Sale">
@@ -360,21 +386,29 @@ export default function SalesForm({
 
         {lots.length > 0 && (
           <div className="mt-4">
-            <div className="mb-2 flex items-center gap-2">
-              <span className="text-sm font-semibold">Pick lots to sell (enter qty per lot):</span>
-              <Button variant="ghost" size="sm" onClick={() => {
-                const next = new Map<number, PackQtyInput>()
-                lots.forEach(r => next.set(r.id, { boxes: '', crates: '', pcs: '' }))
-                setLotQtys(next)
-              }}>
-                Select all
-              </Button>
-              <Button variant="ghost" size="sm" onClick={() => setLotQtys(new Map())} disabled={lotQtys.size === 0}>
-                Clear
-              </Button>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold">Pick lots to sell (enter qty per lot):</span>
+                <Button variant="ghost" size="sm" onClick={() => {
+                  const next = new Map<number, PackQtyInput>()
+                  lots.forEach(r => next.set(r.id, { boxes: '', crates: '', pcs: '' }))
+                  setLotQtys(next)
+                }}>
+                  Select all
+                </Button>
+                <Button variant="ghost" size="sm" onClick={() => setLotQtys(new Map())} disabled={lotQtys.size === 0}>
+                  Clear
+                </Button>
+              </div>
+              <SearchInput
+                value={lotSearch}
+                onChange={setLotSearch}
+                placeholder="Container / brand / count…"
+                className="w-72"
+              />
             </div>
             <Table headers={['', 'Brand', 'Container', 'Count', 'Storage', 'Available (base)', 'Available (pcs)', 'Qty to Sell']}>
-              {lots.map((r) => {
+              {lotPager.visible.map((r) => {
                 const on = lotQtys.has(r.id)
                 const inputs = lotQtys.get(r.id) ?? { boxes: '', crates: '', pcs: '' }
                 const unit = lotUnit(r)
@@ -453,6 +487,12 @@ export default function SalesForm({
                 )
               })}
             </Table>
+            <PagerFooter
+              total={lotPager.total}
+              shown={lotPager.visible.length}
+              expanded={lotPager.expanded}
+              onToggle={lotPager.toggle}
+            />
           </div>
         )}
 
@@ -482,10 +522,22 @@ export default function SalesForm({
       </Card>
 
       {/* Recent Sales List with 3-day edit indicator */}
-      <Card title="Recent Sales">
-        {salesData?.length ? (
+      <Card
+        title={`Recent Sales (${visibleSales.length})`}
+        collapsible
+        actions={
+          <SearchInput
+            value={saleSearch}
+            onChange={setSaleSearch}
+            placeholder="Invoice number / party…"
+            className="w-72"
+          />
+        }
+      >
+        {visibleSales.length ? (
+          <>
           <Table headers={['Date', 'Invoice', 'Party', 'Channel', 'Total pcs', 'Lines', 'Status', '']}>
-            {salesData.map((s: any) => (
+            {salePager.visible.map((s: any) => (
               <Fragment key={s.id}>
                 <tr className="hover:bg-slate-50">
                   <td className="px-3 py-2 text-xs">{s.movement_date}</td>
@@ -544,8 +596,17 @@ export default function SalesForm({
               </Fragment>
             ))}
           </Table>
+          <PagerFooter
+            total={salePager.total}
+            shown={salePager.visible.length}
+            expanded={salePager.expanded}
+            onToggle={salePager.toggle}
+          />
+          </>
         ) : (
-          <EmptyState message="No sales recorded yet." />
+          <EmptyState
+            message={saleSearch.trim() ? `No sales match “${saleSearch.trim()}”.` : 'No sales recorded yet.'}
+          />
         )}
       </Card>
 

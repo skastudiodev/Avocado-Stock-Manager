@@ -41,7 +41,14 @@ CREATE TABLE IF NOT EXISTS parties (
   name              TEXT NOT NULL UNIQUE COLLATE NOCASE,
   channel           TEXT NOT NULL CHECK (channel IN ('MT','GT','TWO_NO')),
   default_branch_id INTEGER REFERENCES branches(id),
-  last_branch_id    INTEGER REFERENCES branches(id)
+  last_branch_id    INTEGER REFERENCES branches(id),
+  parent_party_id   INTEGER REFERENCES parties(id)
+);
+
+CREATE TABLE IF NOT EXISTS party_branches (
+  party_id  INTEGER NOT NULL REFERENCES parties(id) ON DELETE CASCADE,
+  branch_id INTEGER NOT NULL REFERENCES branches(id),
+  PRIMARY KEY (party_id, branch_id)
 );
 
 CREATE TABLE IF NOT EXISTS containers (
@@ -84,8 +91,14 @@ CREATE TABLE IF NOT EXISTS inventory (
   branch_id            INTEGER NOT NULL REFERENCES branches(id),
   storage_location_id  INTEGER NOT NULL REFERENCES storage_locations(id),
   count_code           TEXT NOT NULL REFERENCES count_sizes(code),
-  pack_type            TEXT NOT NULL CHECK (pack_type IN ('BOX_4KG','CRATE_10KG','LOOSE_KG','REPACK_MIX')),
+  pack_type            TEXT NOT NULL CHECK (pack_type IN ('BOX_4KG','CRATE_10KG','LOOSE_KG','REPACK_MIX','MIX_BOX','MIX_CRATE')),
   qty_pcs              INTEGER NOT NULL DEFAULT 0 CHECK (qty_pcs >= 0),
+  -- MIX stock physically held in boxes/crates whose piece count is unknown is
+  -- tracked here in whole packages; qty_pcs stays 0 until the count is known.
+  qty_packs            REAL NOT NULL DEFAULT 0 CHECK (qty_packs >= 0),
+  -- Physical pieces per package, entered by the operator when a MIX pack lot
+  -- is converted to/from pcs. NULL = count unknown (packages only).
+  pcs_per_pack         INTEGER CHECK (pcs_per_pack IS NULL OR pcs_per_pack > 0),
   status               TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','EXHAUSTED')),
   updated_at           TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE (container_id, branch_id, storage_location_id, count_code, pack_type)
@@ -125,6 +138,15 @@ CREATE TABLE IF NOT EXISTS mt_purchase_orders (
   received_by_user_id   INTEGER REFERENCES users(id),
   received_modified_at  TEXT,
   received_modified_by  INTEGER REFERENCES users(id),
+  grn_number            TEXT,
+  grn_received_pcs      INTEGER,
+  grn_qc_loss_pcs       INTEGER,
+  grn_returned_pcs      INTEGER,
+  grn_date              TEXT,
+  grn_recorded_at       TEXT,
+  grn_recorded_by       INTEGER REFERENCES users(id),
+  grn_reconciled_at     TEXT,
+  grn_reconciled_by     INTEGER REFERENCES users(id),
   voided_at             TEXT
 );
 
@@ -148,6 +170,18 @@ CREATE TABLE IF NOT EXISTS mt_po_lines (
 );
 
 CREATE INDEX IF NOT EXISTS idx_po_lines ON mt_po_lines(po_id);
+
+CREATE TABLE IF NOT EXISTS mt_po_grn_differences (
+  po_id            INTEGER NOT NULL REFERENCES mt_purchase_orders(id) ON DELETE CASCADE,
+  component        TEXT NOT NULL CHECK (component IN ('ACCEPTED','QC','RETURNED')),
+  receiving_pcs    INTEGER NOT NULL,
+  grn_pcs          INTEGER NOT NULL,
+  difference_pcs   INTEGER NOT NULL,
+  resolution       TEXT CHECK (resolution IN ('ACCEPTED','WASTAGE')),
+  resolved_at      TEXT,
+  resolved_by      INTEGER REFERENCES users(id),
+  PRIMARY KEY (po_id, component)
+);
 
 -- Import receipt headers group the append-only IMPORT movement rows so one
 -- receipt can be corrected without touching other receipts on a shared container.
@@ -344,7 +378,7 @@ CREATE TABLE IF NOT EXISTS transfer_note_lines (
   brand_id        INTEGER NOT NULL,          -- denormalised snapshot for the printable note
   container_id    INTEGER NOT NULL,
   count_code      TEXT NOT NULL,
-  pack_type       TEXT NOT NULL,
+  pack_type           TEXT NOT NULL,
   from_branch_id  INTEGER NOT NULL,
   from_storage_id INTEGER NOT NULL,
   sent_pcs        INTEGER NOT NULL,

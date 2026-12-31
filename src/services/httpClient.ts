@@ -137,7 +137,8 @@ class HttpClient {
   // ---- Import ----
   import = (input: any) => this.request<{ ok: true; data: any }>('/api/import', { method: 'POST', body: JSON.stringify(input) });
   importReceipts = {
-    list: () => this.request<{ ok: true; data: any[] }>('/api/import/receipts'),
+    list: (filters: { search?: string; limit?: number } = {}) =>
+      this.request<{ ok: true; data: any[] }>('/api/import/receipts', { params: filters }),
     detail: (id: string) => this.request<{ ok: true; data: any }>(`/api/import/receipts/${encodeURIComponent(id)}`),
     update: (id: string, input: any) => this.request<{ ok: true; data: any }>(`/api/import/receipts/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) }),
     delete: (id: string) => this.request<{ ok: true; data: any }>(`/api/import/receipts/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -173,9 +174,14 @@ class HttpClient {
   po = {
     dispatch: (input: any) => this.request<{ ok: true; data: any }>('/api/po/dispatch', { method: 'POST', body: JSON.stringify(input) }),
     receipt: (input: any) => this.request<{ ok: true; data: any }>('/api/po/receipt', { method: 'POST', body: JSON.stringify(input) }),
+    receiving: (input: any) => this.request<{ ok: true; data: any }>('/api/po/receiving', { method: 'POST', body: JSON.stringify(input) }),
+    grn: (input: any) => this.request<{ ok: true; data: any }>('/api/po/grn', { method: 'POST', body: JSON.stringify(input) }),
+    resolveGrnDifference: (poId: number, input: any) => this.request<{ ok: true; data: any }>(`/api/po/${poId}/grn/difference`, { method: 'POST', body: JSON.stringify(input) }),
     list: (filters: any = {}) => this.request<{ ok: true; data: any[] }>('/api/po/list', { params: filters }),
     lines: (poId: number) => this.request<{ ok: true; data: any[] }>(`/api/po/${poId}/lines`),
     update: (poId: number, input: any) => this.request<{ ok: true; data: any }>(`/api/po/${poId}`, { method: 'PATCH', body: JSON.stringify(input) }),
+    updateReceiving: (poId: number, input: any) => this.request<{ ok: true; data: any }>(`/api/po/${poId}/receiving`, { method: 'PATCH', body: JSON.stringify(input) }),
+    deleteReceiving: (poId: number) => this.request<{ ok: true; data: any }>(`/api/po/${poId}/receiving`, { method: 'DELETE' }),
     updateReceipt: (poId: number, input: any) => this.request<{ ok: true; data: any }>(`/api/po/${poId}/receipt`, { method: 'PATCH', body: JSON.stringify(input) }),
     deleteReceipt: (poId: number) => this.request<{ ok: true; data: any }>(`/api/po/${poId}/receipt`, { method: 'DELETE' }),
     delete: (poId: number) => this.request<{ ok: true; data: any }>(`/api/po/${poId}`, { method: 'DELETE' }),
@@ -185,7 +191,8 @@ class HttpClient {
   sales = {
     create: (input: any) => this.request<{ ok: true; data: any }>('/api/sales', { method: 'POST', body: JSON.stringify(input) }),
     legacy: (input: any) => this.request<{ ok: true; data: any }>('/api/sales/legacy', { method: 'POST', body: JSON.stringify(input) }),
-    list: (filters: any = {}) => this.request<{ ok: true; data: any[] }>('/api/sales', { params: filters }),
+    list: (filters: { search?: string; limit?: number; party_id?: number; branch_id?: number; date_from?: string; date_to?: string } = {}) =>
+      this.request<{ ok: true; data: any[] }>('/api/sales', { params: filters }),
     detail: (id: string) => this.request<{ ok: true; data: any }>(`/api/sales/${encodeURIComponent(id)}`),
     update: (id: string, input: any) => this.request<{ ok: true; data: any }>(`/api/sales/${id}`, { method: 'PATCH', body: JSON.stringify(input) }),
     delete: (id: string) => this.request<{ ok: true; data: any }>(`/api/sales/${id}`, { method: 'DELETE' }),
@@ -208,6 +215,7 @@ class HttpClient {
       this.request<{ ok: true; data: any[] }>('/api/stock/available-containers', { params: { branchId, storageId } }),
     containerLines: (containerId: number, branchId: number, storageId: number | null) =>
       this.request<{ ok: true; data: any[] }>('/api/stock/container-lines', { params: { containerId, branchId, storageId } }),
+    mixConvert: (input: any) => this.request<{ ok: true; data: any }>('/api/stock/mix-convert', { method: 'POST', body: JSON.stringify(input) }),
   };
 
   // ---- Dashboard ----
@@ -345,9 +353,14 @@ export const legacyApi: any = {
   po: {
     dispatch: (input: any) => apiCall(httpClient.po.dispatch(input)),
     receipt: (input: any) => apiCall(httpClient.po.receipt(input)),
+    receiving: (input: any) => apiCall(httpClient.po.receiving(input)),
+    grn: (input: any) => apiCall(httpClient.po.grn(input)),
+    resolveGrnDifference: (poId: number, input: any) => apiCall(httpClient.po.resolveGrnDifference(poId, input)),
     list: (filters: any = {}) => apiCall(httpClient.po.list(filters)),
     lines: (poId: number) => apiCall(httpClient.po.lines(poId)),
     update: (poId: number, input: any) => apiCall(httpClient.po.update(poId, input)),
+    updateReceiving: (poId: number, input: any) => apiCall(httpClient.po.updateReceiving(poId, input)),
+    deleteReceiving: (poId: number) => apiCallNoData(httpClient.po.deleteReceiving(poId)),
     delete: (poId: number) => apiCall(httpClient.po.delete(poId)),
   },
   movements: {

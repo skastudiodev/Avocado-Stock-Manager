@@ -226,6 +226,229 @@ function migrateTransferNotesV2(db: Db): void {
 }
 
 /**
+ * Modern Trade v3 migration: PO → Receiving → GRN reconciliation.
+ *
+ * Older databases carry `mt_purchase_orders.status CHECK (DISPATCHED|RECEIVED)`
+ * and an `inventory.pack_type CHECK` without the MIX pack buckets. SQLite cannot
+ * relax a CHECK, so both tables are rebuilt in place (create-new → copy → swap)
+ * whenever the stored DDL is missing the new labels. Existing data is preserved
+ * verbatim; only the stage labels move:
+ *   DISPATCHED (never GRN'd) → DISPATCHED  ("awaiting Receiving")
+ *   RECEIVED   (old GRN)     → RECEIVED    ("awaiting GRN reconciliation")
+ *
+ * Also adds: party_branches (Modern Trade multi-branch), parties.parent_party_id,
+ * mt_po_grn_differences, and the inventory pack columns used for MIX stock held
+ * in boxes/crates. Idempotent — safe to run on every startup.
+ */
+function migrateModernTradeV3(db: Db): void {
+  const invDdl = get<{ sql: string }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'inventory'`,
+  )?.sql ?? '';
+
+  if (!invDdl.includes('MIX_BOX')) {
+    db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      db.exec(`
+        CREATE TABLE inventory_v3 (
+          id                   INTEGER PRIMARY KEY AUTOINCREMENT,
+          brand_id             INTEGER NOT NULL REFERENCES brands(id),
+          container_id         INTEGER NOT NULL REFERENCES containers(id),
+          branch_id            INTEGER NOT NULL REFERENCES branches(id),
+          storage_location_id  INTEGER NOT NULL REFERENCES storage_locations(id),
+          count_code           TEXT NOT NULL REFERENCES count_sizes(code),
+          pack_type            TEXT NOT NULL CHECK (pack_type IN
+                                 ('BOX_4KG','CRATE_10KG','LOOSE_KG','REPACK_MIX','MIX_BOX','MIX_CRATE')),
+          qty_pcs              INTEGER NOT NULL DEFAULT 0 CHECK (qty_pcs >= 0),
+          qty_packs            REAL NOT NULL DEFAULT 0 CHECK (qty_packs >= 0),
+          pcs_per_pack         INTEGER CHECK (pcs_per_pack IS NULL OR pcs_per_pack > 0),
+          status               TEXT NOT NULL DEFAULT 'ACTIVE' CHECK (status IN ('ACTIVE','EXHAUSTED')),
+          updated_at           TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE (container_id, branch_id, storage_location_id, count_code, pack_type)
+        )
+      `);
+      db.exec(`
+        INSERT INTO inventory_v3
+          (id, brand_id, container_id, branch_id, storage_location_id, count_code,
+           pack_type, qty_pcs, qty_packs, pcs_per_pack, status, updated_at)
+        SELECT id, brand_id, container_id, branch_id, storage_location_id, count_code,
+               pack_type, qty_pcs, 0,
+               CASE
+                 WHEN pack_type = 'BOX_4KG'   THEN NULLIF(CAST(count_code AS INTEGER), 0)
+                 WHEN pack_type = 'CRATE_10KG' THEN CASE
+                   WHEN CAST(count_code AS INTEGER) > 0 THEN CAST(count_code AS INTEGER) * 2.5 ELSE NULL END
+                 ELSE NULL
+               END,
+               status, updated_at
+        FROM inventory
+      `);
+      db.exec(`DROP TABLE inventory`);
+      db.exec(`ALTER TABLE inventory_v3 RENAME TO inventory`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_inventory_branch ON inventory(branch_id, qty_pcs)`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_inventory_container ON inventory(container_id)`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_inventory_brand ON inventory(brand_id)`);
+      db.exec('COMMIT');
+      console.log('[DB] inventory rebuilt for MIX box/crate stock');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      console.error('[DB] inventory v3 rebuild failed:', (err as Error)?.message);
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  const poDdl = get<{ sql: string }>(
+    `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'mt_purchase_orders'`,
+  )?.sql ?? '';
+
+  if (!poDdl.includes('GRN_PENDING')) {
+    db.exec('PRAGMA foreign_keys = OFF');
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      db.exec(`
+        CREATE TABLE mt_purchase_orders_v3 (
+          id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+          po_number             TEXT NOT NULL UNIQUE COLLATE NOCASE,
+          invoice_number        TEXT,
+          party_id              INTEGER NOT NULL REFERENCES parties(id),
+          container_id          INTEGER NOT NULL REFERENCES containers(id),
+          brand_id              INTEGER NOT NULL REFERENCES brands(id),
+          branch_id             INTEGER NOT NULL REFERENCES branches(id),
+          storage_location_id   INTEGER NOT NULL REFERENCES storage_locations(id),
+          count_code            TEXT NOT NULL REFERENCES count_sizes(code),
+          dispatched_pcs        INTEGER NOT NULL,
+          received_pcs          INTEGER NOT NULL DEFAULT 0,
+          qc_loss_pcs           INTEGER NOT NULL DEFAULT 0,
+          returned_pcs          INTEGER NOT NULL DEFAULT 0,
+          grn_number            TEXT,
+          grn_received_pcs      INTEGER,
+          grn_qc_loss_pcs       INTEGER,
+          grn_returned_pcs      INTEGER,
+          grn_date              TEXT,
+          grn_recorded_at       TEXT,
+          grn_recorded_by       INTEGER REFERENCES users(id),
+          grn_reconciled_at     TEXT,
+          grn_reconciled_by     INTEGER REFERENCES users(id),
+          status                TEXT NOT NULL DEFAULT 'DISPATCHED'
+                                CHECK (status IN ('DISPATCHED','RECEIVED','GRN_PENDING','RECONCILED')),
+          created_at            TEXT NOT NULL DEFAULT (datetime('now')),
+          received_at           TEXT,
+          created_by_user_id    INTEGER REFERENCES users(id),
+          last_modified_at      TEXT,
+          last_modified_by      INTEGER REFERENCES users(id),
+          received_by_user_id   INTEGER REFERENCES users(id),
+          received_modified_at  TEXT,
+          received_modified_by  INTEGER REFERENCES users(id),
+          voided_at             TEXT
+        )
+      `);
+      // Legacy GRN figures become the Receiving record; the PO re-opens at the
+      // GRN stage so the party's GRN is verified against them.
+      db.exec(`
+        INSERT INTO mt_purchase_orders_v3
+          (id, po_number, invoice_number, party_id, container_id, brand_id, branch_id,
+           storage_location_id, count_code, dispatched_pcs, received_pcs, qc_loss_pcs,
+           returned_pcs, status, created_at, received_at, created_by_user_id,
+           last_modified_at, last_modified_by, received_by_user_id,
+           received_modified_at, received_modified_by, voided_at)
+        SELECT id, po_number, invoice_number, party_id, container_id, brand_id, branch_id,
+               storage_location_id, count_code, dispatched_pcs, received_pcs, qc_loss_pcs,
+               returned_pcs, status, created_at, received_at, created_by_user_id,
+               last_modified_at, last_modified_by, received_by_user_id,
+               received_modified_at, received_modified_by, voided_at
+        FROM mt_purchase_orders
+      `);
+      db.exec(`DROP TABLE mt_purchase_orders`);
+      db.exec(`ALTER TABLE mt_purchase_orders_v3 RENAME TO mt_purchase_orders`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_po_status ON mt_purchase_orders(status)`);
+      db.exec(`CREATE INDEX IF NOT EXISTS idx_po_container ON mt_purchase_orders(container_id)`);
+      db.exec('COMMIT');
+      console.log('[DB] mt_purchase_orders rebuilt for the PO → Receiving → GRN workflow');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      console.error('[DB] mt_purchase_orders v3 rebuild failed:', (err as Error)?.message);
+      throw err;
+    } finally {
+      db.exec('PRAGMA foreign_keys = ON');
+    }
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS party_branches (
+      party_id  INTEGER NOT NULL REFERENCES parties(id) ON DELETE CASCADE,
+      branch_id INTEGER NOT NULL REFERENCES branches(id),
+      PRIMARY KEY (party_id, branch_id)
+    )
+  `);
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS mt_po_grn_differences (
+      po_id          INTEGER NOT NULL REFERENCES mt_purchase_orders(id) ON DELETE CASCADE,
+      component      TEXT NOT NULL CHECK (component IN ('ACCEPTED','QC','RETURNED')),
+      receiving_pcs  INTEGER NOT NULL,
+      grn_pcs        INTEGER NOT NULL,
+      difference_pcs INTEGER NOT NULL,
+      resolution     TEXT CHECK (resolution IN ('ACCEPTED','WASTAGE')),
+      resolved_at    TEXT,
+      resolved_by    INTEGER REFERENCES users(id),
+      PRIMARY KEY (po_id, component)
+    )
+  `);
+
+  const partyCols = new Set(
+    db.prepare(`PRAGMA table_info(parties)`).all().map((c: any) => c.name),
+  );
+  if (!partyCols.has('parent_party_id')) {
+    db.exec(`ALTER TABLE parties ADD COLUMN parent_party_id INTEGER REFERENCES parties(id)`);
+  }
+
+  // Backfill explicit party↔branch links from the data already recorded
+  // (default branch, last used branch and every dispatch/sale origin).
+  try {
+    db.exec(`
+      INSERT OR IGNORE INTO party_branches (party_id, branch_id)
+      SELECT id, default_branch_id FROM parties WHERE default_branch_id IS NOT NULL
+    `);
+    db.exec(`
+      INSERT OR IGNORE INTO party_branches (party_id, branch_id)
+      SELECT id, last_branch_id FROM parties WHERE last_branch_id IS NOT NULL
+    `);
+    db.exec(`
+      INSERT OR IGNORE INTO party_branches (party_id, branch_id)
+      SELECT m.party_id, m.from_branch_id
+        FROM stock_movements m
+       WHERE m.party_id IS NOT NULL AND m.from_branch_id IS NOT NULL
+    `);
+    db.exec(`
+      INSERT OR IGNORE INTO party_branches (party_id, branch_id)
+      SELECT po.party_id, po.branch_id FROM mt_purchase_orders po
+    `);
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.warn('[DB] party_branches backfill skipped:', (err as Error)?.message);
+  }
+
+  // Box/crate lots get their exact pack balance backfilled from pcs + count.
+  try {
+    db.exec(`
+      UPDATE inventory
+         SET qty_packs = CASE
+               WHEN pack_type = 'BOX_4KG' AND CAST(count_code AS INTEGER) > 0
+                 THEN qty_pcs * 1.0 / CAST(count_code AS INTEGER)
+               WHEN pack_type = 'CRATE_10KG' AND CAST(count_code AS INTEGER) > 0
+                 THEN qty_pcs * 2.0 / (CAST(count_code AS INTEGER) * 5)
+               ELSE 0
+             END
+       WHERE qty_packs = 0 AND qty_pcs > 0 AND count_code <> 'MIX'
+    `);
+  } catch (err) {
+    // eslint-disable-next-line no-console
+    console.warn('[DB] inventory qty_packs backfill skipped:', (err as Error)?.message);
+  }
+}
+
+/**
  * Open (and if needed create) the database.
  * @param dbPath Full path to the SQLite file (from config)
  */
@@ -288,6 +511,8 @@ export function openDatabase(dbPath: string): Db {
   }
   // Transfer-note workflow v2: in-transit / on-hold lifecycle.
   migrateTransferNotesV2(db);
+  // Modern Trade workflow v3: PO → Receiving → GRN reconciliation + MIX packs.
+  migrateModernTradeV3(db);
   const migratedTnCols = new Set(
     db.prepare(`PRAGMA table_info(transfer_notes)`).all().map((c: any) => c.name),
   );

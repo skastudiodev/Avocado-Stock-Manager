@@ -4,15 +4,17 @@
 // ============================================================================
 
 import { useEffect, useMemo, useState } from 'react'
+import { Fragment } from 'react'
 import type { StorageType } from '../types/inventory'
 import { call, today } from '../lib/api'
 import {
-  Badge, Button, Card, Field, Input, Modal, Select, Table, TextArea, useAsyncAction, useToast,
+  Badge, Button, Card, Field, Input, Modal, PagerFooter, SearchInput, Select, Table, TextArea,
+  useAsyncAction, useDebounced, usePager, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
 import { linePieces } from '../services/ledgerService'
-import { PACK_TYPE_LABELS, fmtDec } from '../services/conversions'
+import { PACK_TYPE_LABELS, baseUnitLabel, fmtDec } from '../services/conversions'
 import { piecesTo4kgBoxes, piecesTo10kgCrates, fmtPcs } from '../services/conversions'
 import type { PackType } from '../types/inventory'
 import type { ContainerCodeStatus } from '../types/api'
@@ -31,9 +33,14 @@ interface ImportReceipt {
   created_at: string
   created_by_user_id: number | null
   brand_name?: string
+  branch_name?: string
+  storage_name?: string
   container_code: string
   line_count?: number
   total_pcs?: number
+  total_boxes?: number
+  total_crates?: number
+  total_loose_pcs?: number
 }
 
 interface ImportReceiptMovement {
@@ -94,6 +101,11 @@ export default function ImportContainerForm({
   const [receiptReload, setReceiptReload] = useState(0)
   const [receiptLoading, setReceiptLoading] = useState(true)
   const [receiptLoadError, setReceiptLoadError] = useState('')
+  const [receiptSearch, setReceiptSearch] = useState('')
+  const receiptQuery = useDebounced(receiptSearch, 250)
+  const [expandedReceipts, setExpandedReceipts] = useState<Set<string>>(new Set())
+  const [receiptLines, setReceiptLines] = useState<Record<string, ImportReceiptMovement[]>>({})
+  const receiptPager = usePager(receiptRows, 10)
   const [editingReceipt, setEditingReceipt] = useState<ImportReceipt | null>(null)
   const [editArrival, setEditArrival] = useState('')
   const [editNotes, setEditNotes] = useState('')
@@ -113,14 +125,45 @@ export default function ImportContainerForm({
     let alive = true
     setReceiptLoading(true)
     setReceiptLoadError('')
-    httpClient.importReceipts.list()
+    httpClient.importReceipts.list({ search: receiptQuery.trim() || undefined })
       .then((result) => { if (alive) setReceiptRows(result.data as ImportReceipt[]) })
       .catch((error) => {
         if (alive) setReceiptLoadError(error instanceof Error ? error.message : String(error))
       })
       .finally(() => { if (alive) setReceiptLoading(false) })
     return () => { alive = false }
-  }, [receiptReload])
+  }, [receiptReload, receiptQuery])
+
+  /** Quantity the receipt line was recorded in — boxes / crates / pcs. */
+  function lineBaseQty(line: ImportReceiptMovement): string {
+    const packs = line.pack_qty ?? (
+      line.pack_type === 'BOX_4KG' ? piecesTo4kgBoxes(line.delta_pcs, line.count_code)
+        : line.pack_type === 'CRATE_10KG' ? piecesTo10kgCrates(line.delta_pcs, line.count_code)
+          : null
+    )
+    if (packs == null) return `${fmtPcs(line.delta_pcs)} pcs`
+    return `${fmtDec(packs)} ${baseUnitLabel(line.pack_type)}`
+  }
+
+  function toggleReceipt(id: string) {
+    setExpandedReceipts((current) => {
+      const next = new Set(current)
+      if (next.has(id)) {
+        next.delete(id)
+        return next
+      }
+      next.add(id)
+      if (!receiptLines[id]) {
+        void httpClient.importReceipts.detail(id)
+          .then((result) => {
+            const detail = result.data as ImportReceipt & { lines: ImportReceiptMovement[] }
+            setReceiptLines((existing) => ({ ...existing, [id]: detail.lines.filter((line) => !line.voided_at) }))
+          })
+          .catch((error) => toast('error', error instanceof Error ? error.message : 'Could not load import lines.'))
+      }
+      return next
+    })
+  }
 
   function canEditReceipt(receipt: ImportReceipt) {
     if (user?.role === 'ADMIN') return true
@@ -307,7 +350,7 @@ export default function ImportContainerForm({
   }
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="w-full space-y-4">
       <h2 className="text-lg font-bold text-avocado-950">Container / Shipment Import</h2>
 
       <Card title="Shipment identity">
@@ -528,43 +571,108 @@ export default function ImportContainerForm({
         </div>
       </Card>
 
-      <Card title="Import receipt history">
+      <Card
+        title="Import receipt history"
+        actions={
+          <>
+            <SearchInput
+              value={receiptSearch}
+              onChange={setReceiptSearch}
+              placeholder="Container / brand / notes…"
+              className="w-64"
+            />
+            <Button variant="ghost" onClick={() => setReceiptReload((value) => value + 1)}>↻ Refresh</Button>
+          </>
+        }
+      >
         {receiptLoadError && <p className="mb-3 text-sm text-red-700">{receiptLoadError}</p>}
         {receiptLoading ? (
           <p className="text-sm text-slate-500">Loading import history…</p>
-        ) : receiptRows.length ? (
-          <Table headers={['Date', 'Brand', 'Container', 'Branch', 'Lines', 'Imported', 'Status', 'Actions']}>
-            {receiptRows.map((receipt) => {
-              const brand = masters.brands.find((item) => item.id === receipt.brand_id)?.name ?? `Brand #${receipt.brand_id}`
-              const branch = masters.branches.find((item) => item.id === receipt.branch_id)?.name ?? `Branch #${receipt.branch_id}`
-              return (
-                <tr key={receipt.id} className="hover:bg-slate-50">
-                  <td className="px-3 py-2 text-xs">{receipt.movement_date}</td>
-                  <td className="px-3 py-2">{brand}</td>
-                  <td className="px-3 py-2 font-mono text-xs">{receipt.container_code}</td>
-                  <td className="px-3 py-2 text-xs">{branch}</td>
-                  <td className="px-3 py-2 text-center">{receipt.line_count ?? 0}</td>
-                  <td className="px-3 py-2 font-semibold">{fmtPcs(receipt.total_pcs ?? 0)} pcs</td>
-                  <td className="px-3 py-2"><Badge tone={receipt.status === 'VOIDED' ? 'red' : receipt.status === 'EDITED' ? 'amber' : 'green'}>{receipt.status}</Badge></td>
-                  <td className="px-3 py-2 text-right">
-                    <div className="flex justify-end gap-1">
-                      {receipt.status !== 'VOIDED' && canEditReceipt(receipt) && (
-                        <Button variant="ghost" onClick={() => void openReceiptEdit(receipt)} className="px-2 py-1 text-xs">
-                          Edit
-                        </Button>
-                      )}
-                      {receipt.status !== 'VOIDED' && user?.role === 'ADMIN' && (
-                        <Button variant="danger" onClick={() => void deleteReceipt(receipt)} className="px-2 py-1 text-xs">
-                          Void
-                        </Button>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              )
-            })}
-          </Table>
-        ) : <p className="text-sm text-slate-500">No import receipts recorded yet.</p>}
+        ) : receiptPager.total ? (
+          <>
+            <Table headers={['Date', 'Brand', 'Container', 'Branch / Storage', 'Lines', 'Imported (base unit)', 'Status', 'Actions']}>
+              {receiptPager.visible.map((receipt) => {
+                const brand = receipt.brand_name ?? masters.brands.find((item) => item.id === receipt.brand_id)?.name ?? `Brand #${receipt.brand_id}`
+                const branch = receipt.branch_name ?? masters.branches.find((item) => item.id === receipt.branch_id)?.name ?? `Branch #${receipt.branch_id}`
+                const expanded = expandedReceipts.has(receipt.id)
+                const packs: string[] = []
+                if (receipt.total_boxes) packs.push(`${fmtDec(receipt.total_boxes)} 4kg boxes`)
+                if (receipt.total_crates) packs.push(`${fmtDec(receipt.total_crates)} 10kg crates`)
+                if (receipt.total_loose_pcs) packs.push(`${fmtPcs(receipt.total_loose_pcs)} loose pcs`)
+                return (
+                  <Fragment key={receipt.id}>
+                    <tr className="hover:bg-slate-50">
+                      <td className="px-3 py-2 text-xs">{receipt.movement_date}</td>
+                      <td className="px-3 py-2">{brand}</td>
+                      <td className="px-3 py-2 font-mono text-xs">
+                        <button
+                          type="button"
+                          onClick={() => toggleReceipt(receipt.id)}
+                          aria-expanded={expanded}
+                          title="Show the lines in this import"
+                          className="font-semibold text-avocado-800 hover:underline"
+                        >
+                          {expanded ? '▾' : '▸'} {receipt.container_code}
+                        </button>
+                      </td>
+                      <td className="px-3 py-2 text-xs">{branch}{receipt.storage_name ? ` · ${receipt.storage_name}` : ''}</td>
+                      <td className="px-3 py-2 text-center">{receipt.line_count ?? 0}</td>
+                      <td className="cell-wrap px-3 py-2 font-semibold">
+                        {packs.length ? packs.join(' · ') : `${fmtPcs(receipt.total_pcs ?? 0)} pcs`}
+                      </td>
+                      <td className="px-3 py-2"><Badge tone={receipt.status === 'VOIDED' ? 'red' : receipt.status === 'EDITED' ? 'amber' : 'green'}>{receipt.status}</Badge></td>
+                      <td className="px-3 py-2 text-right">
+                        <div className="flex justify-end gap-1">
+                          {receipt.status !== 'VOIDED' && canEditReceipt(receipt) && (
+                            <Button variant="ghost" onClick={() => void openReceiptEdit(receipt)} className="px-2 py-1 text-xs">
+                              Edit
+                            </Button>
+                          )}
+                          {receipt.status !== 'VOIDED' && user?.role === 'ADMIN' && (
+                            <Button variant="danger" onClick={() => void deleteReceipt(receipt)} className="px-2 py-1 text-xs">
+                              Void
+                            </Button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                    {expanded && (
+                      <tr>
+                        <td colSpan={8} className="bg-slate-50 px-4 py-3">
+                          {receiptLines[receipt.id] ? (
+                            <Table headers={['Count', 'Pack type', 'Received (base unit)', '≈ Pieces', 'Notes']}>
+                              {receiptLines[receipt.id].map((line, idx) => (
+                                <tr key={`${receipt.id}-${idx}`}>
+                                  <td className="px-3 py-2">{line.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : line.count_code}</td>
+                                  <td className="px-3 py-2 text-xs">{PACK_TYPE_LABELS[line.pack_type] ?? line.pack_type}</td>
+                                  <td className="px-3 py-2 font-semibold">{lineBaseQty(line)}</td>
+                                  <td className="px-3 py-2 text-xs text-slate-500">{fmtPcs(line.delta_pcs)} pcs</td>
+                                  <td className="cell-wrap px-3 py-2 text-xs text-slate-500">
+                                    {line.loose_kg ? `≈ ${fmtDec(line.loose_kg)} kg` : '—'}
+                                  </td>
+                                </tr>
+                              ))}
+                            </Table>
+                          ) : <p className="text-sm text-slate-500">Loading import lines…</p>}
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                )
+              })}
+            </Table>
+            <PagerFooter
+              total={receiptPager.total}
+              shown={receiptPager.visible.length}
+              expanded={receiptPager.expanded}
+              onToggle={receiptPager.toggle}
+            />
+          </>
+        ) : (
+          <p className="text-sm text-slate-500">
+            {receiptSearch.trim() ? `No import receipts match “${receiptSearch.trim()}”.` : 'No import receipts recorded yet.'}
+          </p>
+        )}
       </Card>
 
       <Modal

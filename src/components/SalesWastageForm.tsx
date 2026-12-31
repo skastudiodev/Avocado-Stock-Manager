@@ -166,7 +166,7 @@ export default function SalesWastageForm({
   const channels = mode === 'SALE' ? (['GT', 'MT', 'TWO_NO'] as const) : []
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
+    <div className="w-full space-y-4">
       <div className="flex items-center justify-between">
         <h2 className="text-lg font-bold text-avocado-950">Sales & Wastage Entry</h2>
         <div className="flex rounded-lg border border-avocado-300 bg-white p-1">

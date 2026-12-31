@@ -28,6 +28,19 @@ table td {
   font-variant-numeric: tabular-nums;
 }
 
+/* Keep table rows on one line — long tables scroll sideways instead of
+   wrapping every cell onto a second line (Table wrapper has overflow-x-auto).
+   Add className="cell-wrap" on a cell that genuinely needs to wrap. */
+table td,
+table th {
+  white-space: nowrap;
+}
+table td.cell-wrap {
+  white-space: normal;
+  min-width: 12rem;
+  max-width: 26rem;
+}
+
 /* ---- Windows 11 Fluent scrollbars ---- */
 ::-webkit-scrollbar {
   width: 12px;

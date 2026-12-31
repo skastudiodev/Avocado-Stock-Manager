@@ -1,22 +1,47 @@
 // ============================================================================
-// Modern Trade PO & GRN loop:
+// Modern Trade PO → Receiving → GRN reconciliation loop:
 //   1. DISPATCH pcs of a count from a specific lot against a new PO number
-//   2. RECONCILE the GRN: received + QC loss + returned = dispatched,
-//      returns land back on the SAME container/branch/storage under MIX.
+//   2. RECEIVING — operator records accepted + QC loss + returned (balanced to
+//      dispatch); returns land back on the SAME container/branch/storage as MIX.
+//   3. GRN — the party raises its own GRN against the PO; we verify it against
+//      our Receiving record. Any component that disagrees becomes a pending
+//      difference the operator resolves as Accepted or Wastage.
 // ============================================================================
 
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { call, today } from '../lib/api'
 import {
-  Badge, Button, Card, EmptyState, Field, Input, Modal, Select, Table,
-  useAsyncAction, useReload, useToast,
+  Badge, Button, Card, EmptyState, Field, Input, Modal, PagerFooter, SearchInput, Select, Table,
+  useAsyncAction, usePager, useReload, useToast,
 } from './ui'
 import type { MasterData } from '../services/ledgerService'
 import { storageForBranch } from '../services/ledgerService'
 import { fmtPcs } from '../services/conversions'
-import type { InventoryRow, MtPurchaseOrder, PoLineRow } from '../types/inventory'
+import type {
+  InventoryRow, MtPurchaseOrder, PoLineRow, PoGrnDifference, GrnComponent, GrnResolution,
+} from '../types/inventory'
 import { useAuth } from '../services/authStore'
 import { httpClient } from '../services/httpClient'
+
+const COMPONENT_LABEL: Record<GrnComponent, string> = {
+  ACCEPTED: 'Accepted',
+  QC: 'QC loss',
+  RETURNED: 'Returned',
+}
+
+const STATUS_TONE: Record<string, 'green' | 'amber' | 'blue' | 'slate' | 'red'> = {
+  DISPATCHED: 'blue',
+  RECEIVED: 'amber',
+  GRN_PENDING: 'red',
+  RECONCILED: 'green',
+}
+
+const STATUS_LABEL: Record<string, string> = {
+  DISPATCHED: 'Awaiting Receiving',
+  RECEIVED: 'Awaiting GRN',
+  GRN_PENDING: 'GRN difference',
+  RECONCILED: 'Reconciled',
+}
 
 export default function ModernTradeGrnForm({
   masters,
@@ -57,17 +82,32 @@ export default function ModernTradeGrnForm({
   const [editPoOriginalQty, setEditPoOriginalQty] = useState<Map<number, number>>(new Map())
   const [editPoAddLotId, setEditPoAddLotId] = useState('')
 
-  // ---- GRN modal state
+  // ---- Receiving modal state (step 2)
+  const [recvPo, setRecvPo] = useState<MtPurchaseOrder | null>(null)
+  const [recvLines, setRecvLines] = useState<PoLineRow[]>([])
+  const [recvInvoice, setRecvInvoice] = useState('')
+  const [recvAccepted, setRecvAccepted] = useState('')
+  const [recvQc, setRecvQc] = useState('')
+  const [recvReturned, setRecvReturned] = useState('')
+  const [recvDate, setRecvDate] = useState(today())
+  const [editingRecv, setEditingRecv] = useState(false)
+
+  // ---- GRN modal state (step 3)
   const [grnPo, setGrnPo] = useState<MtPurchaseOrder | null>(null)
   const [grnLines, setGrnLines] = useState<PoLineRow[]>([])
-  const [grnInvoice, setGrnInvoice] = useState('')
-  const [received, setReceived] = useState('')
-  const [qcLoss, setQcLoss] = useState('')
-  const [returned, setReturned] = useState('')
+  const [grnNumber, setGrnNumber] = useState('')
+  const [grnAccepted, setGrnAccepted] = useState('')
+  const [grnQc, setGrnQc] = useState('')
+  const [grnReturned, setGrnReturned] = useState('')
   const [grnDate, setGrnDate] = useState(today())
-  const [editingGrn, setEditingGrn] = useState(false)
+
   const [expandedPoId, setExpandedPoId] = useState<number | null>(null)
   const [poLineDetails, setPoLineDetails] = useState<Map<number, PoLineRow[]>>(new Map())
+  const [receivingSearch, setReceivingSearch] = useState('')
+  const [grnSearch, setGrnSearch] = useState('')
+  const [diffSearch, setDiffSearch] = useState('')
+  const [reconciledSearch, setReconciledSearch] = useState('')
+  const [dispatchLotSearch, setDispatchLotSearch] = useState('')
 
   const storages = useMemo(() => storageForBranch(masters, branchId || null), [masters, branchId])
 
@@ -77,16 +117,14 @@ export default function ModernTradeGrnForm({
     [inventory],
   )
 
-  // Load the branches this party operates in (default + last + history).
+  // Load the branches this party operates in (explicit links + default + history).
   useEffect(() => {
     setPartyBranchIds([])
     if (!partyId) return
     void call(window.api.parties.branches(partyId)).then(setPartyBranchIds).catch(() => setPartyBranchIds([]))
   }, [partyId])
 
-  // Branch dropdown: with a party selected, show only that party's branches
-  // (a party at multiple branches lists all of them). A party with no branch
-  // history yet falls back to every branch that holds stock.
+  // Branch dropdown: with a party selected, show only that party's branches.
   const branchOptions = useMemo(() => {
     if (!partyId) return masters.branches
     if (partyBranchIds.length === 0) {
@@ -139,8 +177,19 @@ export default function ModernTradeGrnForm({
     let list = inventory ?? []
     if (branchId) list = list.filter((r) => r.branch_id === branchId)
     if (storageId) list = list.filter((r) => r.storage_location_id === storageId)
+    const q = dispatchLotSearch.trim().toLocaleLowerCase()
+    if (q) {
+      list = list.filter((r) =>
+        [r.brand_name, r.container_code, r.count_code, r.branch_code, r.storage_name, r.pack_type]
+          .some((value) => String(value ?? '').toLocaleLowerCase().includes(q)),
+      )
+    }
     return list
-  }, [inventory, branchId, storageId])
+  }, [inventory, branchId, storageId, dispatchLotSearch])
+
+  // Lots are paged so a big branch doesn't push the dispatch form off screen,
+  // but every selected lot always stays visible in the summary below.
+  const lotPager = usePager(lots, 12)
 
   // Drop selections that no longer exist in the visible lot list
   useEffect(() => {
@@ -220,13 +269,36 @@ export default function ModernTradeGrnForm({
     }, `PO dispatched — ${entries.length} lot(s), ${fmtPcs(totalPcs)} pcs now in transit against ${poNumber.trim()}.`)
   }
 
-  // ---- GRN reconcile math
-  const openPos = (pos ?? []).filter((p) => p.status === 'DISPATCHED')
-  const nReceived = Math.round(parseFloat(received) || 0)
-  const nQc = Math.round(parseFloat(qcLoss) || 0)
-  const nReturned = Math.round(parseFloat(returned) || 0)
-  const sum = nReceived + nQc + nReturned
-  const grnBalanced = grnPo ? sum === grnPo.dispatched_pcs : false
+  // ---- Stage lists
+  const matchesRef = (po: MtPurchaseOrder, term: string) => {
+    const q = term.trim().toLocaleLowerCase()
+    if (!q) return true
+    return [
+      po.po_number,
+      po.invoice_number,
+      po.grn_number,
+      po.party_name,
+      po.brand_name,
+      po.container_code,
+      po.count_code,
+      po.branch_name,
+      po.storage_name,
+    ].some((value) => String(value ?? '').toLocaleLowerCase().includes(q))
+  }
+
+  const awaitingReceivingAll = (pos ?? []).filter((p) => p.status === 'DISPATCHED')
+  const awaitingGrnAll = (pos ?? []).filter((p) => p.status === 'RECEIVED')
+  const grnPendingAll = (pos ?? []).filter((p) => p.status === 'GRN_PENDING')
+  const reconciledAll = (pos ?? []).filter((p) => p.status === 'RECONCILED')
+
+  const awaitingReceiving = awaitingReceivingAll.filter((po) => matchesRef(po, receivingSearch))
+  const awaitingGrn = awaitingGrnAll.filter((po) => matchesRef(po, grnSearch))
+  const grnPending = grnPendingAll.filter((po) => matchesRef(po, diffSearch))
+  const reconciled = reconciledAll.filter((po) => matchesRef(po, reconciledSearch))
+
+  const receivingPager = usePager(awaitingReceiving, 10)
+  const grnPager = usePager(awaitingGrn, 10)
+  const reconciledPager = usePager(reconciled, 10)
 
   function canEditPo(po: MtPurchaseOrder) {
     if (isAdmin) return true
@@ -235,43 +307,136 @@ export default function ModernTradeGrnForm({
     return Number.isFinite(createdAt) && Date.now() - createdAt <= 3 * 24 * 60 * 60 * 1000
   }
 
-  function canEditGrn(po: MtPurchaseOrder) {
+  function canEditReceiving(po: MtPurchaseOrder) {
     if (isAdmin) return true
     if (user?.role !== 'OPERATOR' || po.received_by_user_id !== user.id || !po.received_at) return false
     const receivedAt = Date.parse(po.received_at)
     return Number.isFinite(receivedAt) && Date.now() - receivedAt <= 3 * 24 * 60 * 60 * 1000
   }
 
+  // ---- Receiving (step 2)
+  async function openReceiving(po: MtPurchaseOrder) {
+    try {
+      const lines = await call(window.api.po.lines(po.id))
+      setEditingRecv(false)
+      setRecvPo(po)
+      setRecvLines(lines)
+      setRecvInvoice(po.invoice_number ?? '')
+      setRecvAccepted(String(po.dispatched_pcs))
+      setRecvQc('0')
+      setRecvReturned('0')
+      setRecvDate(today())
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not load PO item details.')
+    }
+  }
+
+  async function openReceivingEdit(po: MtPurchaseOrder) {
+    try {
+      const lines = await call(window.api.po.lines(po.id))
+      setEditingRecv(true)
+      setRecvPo(po)
+      setRecvLines(lines)
+      setRecvInvoice(po.invoice_number ?? '')
+      setRecvAccepted(String(po.received_pcs))
+      setRecvQc(String(po.qc_loss_pcs))
+      setRecvReturned(String(po.returned_pcs))
+      setRecvDate(po.received_at?.slice(0, 10) ?? today())
+    } catch (error) {
+      toast('error', error instanceof Error ? error.message : 'Could not load Receiving details.')
+    }
+  }
+
+  const nRecvAccepted = Math.round(parseFloat(recvAccepted) || 0)
+  const nRecvQc = Math.round(parseFloat(recvQc) || 0)
+  const nRecvReturned = Math.round(parseFloat(recvReturned) || 0)
+  const recvSum = nRecvAccepted + nRecvQc + nRecvReturned
+  const recvBalanced = recvPo ? recvSum === recvPo.dispatched_pcs : false
+
+  async function saveReceiving() {
+    if (!recvPo) return
+    if (!recvBalanced) {
+      toast('error', `Accepted + QC + returned must equal dispatched (${recvPo.dispatched_pcs} pcs).`)
+      return
+    }
+    await run(async () => {
+      const input = {
+        received_pcs: nRecvAccepted,
+        qc_loss_pcs: nRecvQc,
+        returned_pcs: nRecvReturned,
+        movement_date: recvDate,
+        invoice_number: recvInvoice.trim() || null,
+      }
+      if (editingRecv) {
+        await httpClient.po.updateReceiving(recvPo.id, input)
+      } else {
+        await call(window.api.po.receiving({ po_id: recvPo.id, ...input }))
+      }
+      setRecvPo(null)
+      setEditingRecv(false)
+      refreshPos()
+      refreshInv()
+      onSaved()
+    },
+      nRecvReturned > 0
+        ? `Receiving saved — ${fmtPcs(nRecvReturned)} pcs re-entered stock as MIX on container ${recvPo.container_code}.`
+        : editingRecv ? 'Receiving correction saved.' : 'Receiving saved.',
+    )
+  }
+
+  // ---- GRN (step 3)
   async function openGrn(po: MtPurchaseOrder) {
     try {
       const lines = await call(window.api.po.lines(po.id))
-      setEditingGrn(false)
       setGrnPo(po)
       setGrnLines(lines)
-      setGrnInvoice(po.invoice_number ?? '')
-      setReceived(String(po.dispatched_pcs))
-      setQcLoss('0')
-      setReturned('0')
+      setGrnNumber(po.grn_number ?? '')
+      setGrnAccepted(String(po.received_pcs))
+      setGrnQc(String(po.qc_loss_pcs))
+      setGrnReturned(String(po.returned_pcs))
       setGrnDate(today())
     } catch (error) {
       toast('error', error instanceof Error ? error.message : 'Could not load PO item details.')
     }
   }
 
-  async function openGrnEdit(po: MtPurchaseOrder) {
-    try {
-      const lines = await call(window.api.po.lines(po.id))
-      setEditingGrn(true)
-      setGrnPo(po)
-      setGrnLines(lines)
-      setGrnInvoice(po.invoice_number ?? '')
-      setReceived(String(po.received_pcs))
-      setQcLoss(String(po.qc_loss_pcs))
-      setReturned(String(po.returned_pcs))
-      setGrnDate(po.grn_date ?? po.received_at?.slice(0, 10) ?? today())
-    } catch (error) {
-      toast('error', error instanceof Error ? error.message : 'Could not load GRN details.')
-    }
+  const nGrnAccepted = Math.round(parseFloat(grnAccepted) || 0)
+  const nGrnQc = Math.round(parseFloat(grnQc) || 0)
+  const nGrnReturned = Math.round(parseFloat(grnReturned) || 0)
+
+  async function saveGrn() {
+    if (!grnPo) return
+    await run(async () => {
+      await call(window.api.po.grn({
+        po_id: grnPo.id,
+        grn_number: grnNumber.trim() || null,
+        received_pcs: nGrnAccepted,
+        qc_loss_pcs: nGrnQc,
+        returned_pcs: nGrnReturned,
+        movement_date: grnDate,
+      }))
+      setGrnPo(null)
+      refreshPos()
+      refreshInv()
+      onSaved()
+    }, 'GRN recorded. Any difference vs Receiving is now pending resolution.')
+  }
+
+  // ---- Resolve a GRN difference
+  async function resolveDifference(po: MtPurchaseOrder, component: GrnComponent, resolution: GrnResolution) {
+    const label = COMPONENT_LABEL[component]
+    if (!window.confirm(
+      `Resolve the ${label} difference on PO ${po.po_number} as ${resolution === 'ACCEPTED' ? 'Accepted' : 'Wastage'}? ` +
+      (resolution === 'ACCEPTED'
+        ? 'The party\'s GRN figure becomes the book of record; a returned variance adjusts MIX stock.'
+        : 'The variance is written off as wastage; your Receiving record is unchanged.'),
+    )) return
+    await run(async () => {
+      await call(window.api.po.resolveGrnDifference(po.id, { component, resolution, movement_date: today() }))
+      refreshPos()
+      refreshInv()
+      onSaved()
+    }, `${label} difference resolved as ${resolution === 'ACCEPTED' ? 'Accepted' : 'Wastage'}.`)
   }
 
   async function togglePoLines(po: MtPurchaseOrder) {
@@ -291,7 +456,7 @@ export default function ModernTradeGrnForm({
   }
 
   async function deletePo(poId: number) {
-    if (!window.confirm(`Delete PO #${poId}? This reverses its GRN (if present) and restores all dispatched stock to its origin locations. This cannot be undone.`)) return
+    if (!window.confirm(`Delete PO #${poId}? This reverses its Receiving/GRN (if present) and restores all dispatched stock to its origin locations. This cannot be undone.`)) return
     try {
       const res = await call(window.api.po.delete(poId))
       toast('success', `PO deleted. Restored ${res.restoredLines?.length ?? 0} lot(s) to stock.`)
@@ -319,6 +484,8 @@ export default function ModernTradeGrnForm({
           count_code: line.count_code,
           pack_type: line.pack_type,
           qty_pcs: line.available_pcs ?? 0,
+          qty_packs: 0,
+          pcs_per_pack: null,
           status: (line.available_pcs ?? 0) > 0 ? 'ACTIVE' : 'EXHAUSTED',
           brand_name: line.brand_name,
           container_code: line.container_code,
@@ -394,40 +561,66 @@ export default function ModernTradeGrnForm({
     }, 'Purchase order updated.')
   }
 
-  async function saveGrn() {
-    if (!grnPo) return
-    if (!grnBalanced) {
-      toast('error', `received + QC + returned must equal dispatched (${grnPo.dispatched_pcs} pcs).`)
-      return
-    }
-    await run(async () => {
-      const input = {
-        received_pcs: nReceived,
-        qc_loss_pcs: nQc,
-        returned_pcs: nReturned,
-        movement_date: grnDate,
-        invoice_number: grnInvoice.trim() || null,
-      }
-      if (editingGrn) {
-        await httpClient.po.updateReceipt(grnPo.id, input)
-      } else {
-        await call(window.api.po.receipt({ po_id: grnPo.id, ...input }))
-      }
-      setGrnPo(null)
-      setEditingGrn(false)
-      refreshPos()
-      refreshInv()
-      onSaved()
-    },
-      nReturned > 0
-        ? `GRN reconciled — ${fmtPcs(nReturned)} pcs re-entered stock as MIX on container ${grnPo.container_code}.`
-        : editingGrn ? 'GRN correction saved.' : 'GRN reconciled.',
+  /** Primary clickable reference: invoice number when present, else PO number. */
+  const poRef = (po: MtPurchaseOrder) => po.invoice_number || po.po_number
+
+  function renderPoRow(po: MtPurchaseOrder) {
+    return (
+      <Fragment key={po.id}>
+        <tr className="hover:bg-slate-50">
+          <td className="px-3 py-2 font-mono text-xs font-bold">
+            <button type="button" className="text-avocado-700 underline hover:text-avocado-900" onClick={() => void togglePoLines(po)}>
+              {poRef(po)}
+            </button>
+          </td>
+          <td className="px-3 py-2">{po.party_name}</td>
+          <td className="px-3 py-2 text-xs">{po.brand_name} · {po.container_code}</td>
+          <td className="px-3 py-2">{po.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : po.count_code}</td>
+          <td className="px-3 py-2 font-semibold">{fmtPcs(po.dispatched_pcs)} pcs</td>
+          <td className="px-3 py-2 text-xs text-slate-500">{po.created_at.slice(0, 10)}</td>
+          <td className="px-3 py-2 text-right">
+            <div className="flex items-center gap-2 justify-end">
+              {canEditPo(po) && (
+                <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">Edit</Button>
+              )}
+              {po.status === 'DISPATCHED' && (
+                <Button variant="secondary" onClick={() => void openReceiving(po)}>Record Receiving</Button>
+              )}
+              {po.status === 'RECEIVED' && (
+                <Button variant="secondary" onClick={() => void openGrn(po)}>Record GRN</Button>
+              )}
+              {isAdmin && (
+                <Button variant="danger" onClick={() => deletePo(po.id)} className="px-2 py-1 text-xs">Delete</Button>
+              )}
+            </div>
+          </td>
+        </tr>
+        {expandedPoId === po.id && (
+          <tr>
+            <td colSpan={7} className="bg-slate-50 px-4 py-3">
+              {poLineDetails.has(po.id) ? (
+                <Table headers={['Brand', 'Container', 'Count', 'Branch / storage', 'Dispatched']}>
+                  {(poLineDetails.get(po.id) ?? []).map((line) => (
+                    <tr key={line.id}>
+                      <td className="px-3 py-2">{line.brand_name}</td>
+                      <td className="px-3 py-2 font-mono text-xs">{line.container_code}</td>
+                      <td className="px-3 py-2">{line.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : line.count_code}</td>
+                      <td className="px-3 py-2 text-xs">{line.branch_code} · {line.storage_name}</td>
+                      <td className="px-3 py-2 font-semibold">{fmtPcs(line.dispatched_pcs)} pcs</td>
+                    </tr>
+                  ))}
+                </Table>
+              ) : <p className="text-sm text-slate-500">Loading PO items…</p>}
+            </td>
+          </tr>
+        )}
+      </Fragment>
     )
   }
 
   return (
-    <div className="mx-auto max-w-4xl space-y-4">
-      <h2 className="text-lg font-bold text-avocado-950">Modern Trade — PO Dispatch & GRN</h2>
+    <div className="w-full space-y-4">
+      <h2 className="text-lg font-bold text-avocado-950">Modern Trade — PO → Receiving → GRN</h2>
 
       <Card
         title={
@@ -489,8 +682,20 @@ export default function ModernTradeGrnForm({
 
         <div className="mt-3">
           {lots.length ? (
+            <>
+            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-slate-500">
+                {lots.length} stock lot{lots.length === 1 ? '' : 's'} at this branch{storageId ? ' / storage' : ''}
+              </span>
+              <SearchInput
+                value={dispatchLotSearch}
+                onChange={setDispatchLotSearch}
+                placeholder="Container / brand / count…"
+                className="w-64"
+              />
+            </div>
             <Table headers={['', 'Brand', 'Container', 'Count', 'Branch / Storage', 'Available (pcs)', 'Dispatch qty (pcs)']}>
-              {lots.map((r) => {
+              {lotPager.visible.map((r) => {
                 const on = selected.has(r.id)
                 const qtyVal = selected.get(r.id) ?? ''
                 return (
@@ -529,8 +734,19 @@ export default function ModernTradeGrnForm({
                 )
               })}
             </Table>
+            <PagerFooter
+              total={lotPager.total}
+              shown={lotPager.visible.length}
+              expanded={lotPager.expanded}
+              onToggle={lotPager.toggle}
+            />
+            </>
           ) : (
-            <EmptyState message="No stock at the selected branch/storage — record an import or transfer first." />
+            <EmptyState
+              message={dispatchLotSearch.trim()
+                ? `No stock lots match “${dispatchLotSearch.trim()}”.`
+                : 'No stock at the selected branch/storage — record an import or transfer first.'}
+            />
           )}
         </div>
 
@@ -559,64 +775,121 @@ export default function ModernTradeGrnForm({
         </div>
       </Card>
 
-      <Card title="2 · Open POs awaiting GRN">
-        {openPos.length ? (
-          <Table headers={['PO #', 'Party', 'Brand / Container', 'Count', 'Dispatched', 'Dispatched on', '']}>
-            {openPos.map((po) => (
-              <Fragment key={po.id}>
-                <tr className="hover:bg-slate-50">
-                  <td className="px-3 py-2 font-mono text-xs font-bold">
-                    <button type="button" className="text-avocado-700 underline hover:text-avocado-900" onClick={() => void togglePoLines(po)}>
-                      {po.po_number}
-                    </button>
-                  </td>
+      <Card
+        title={`2 · Awaiting Receiving (${awaitingReceivingAll.length})`}
+        collapsible
+        defaultOpen={awaitingReceivingAll.length > 0}
+        actions={
+          <SearchInput
+            value={receivingSearch}
+            onChange={setReceivingSearch}
+            placeholder="Invoice / PO number…"
+            className="w-64"
+          />
+        }
+      >
+        {awaitingReceiving.length ? (
+          <>
+            <Table headers={['Invoice / PO', 'Party', 'Brand / Container', 'Count', 'Dispatched', 'Dispatched on', '']}>
+              {receivingPager.visible.map(renderPoRow)}
+            </Table>
+            <PagerFooter
+              total={receivingPager.total}
+              shown={receivingPager.visible.length}
+              expanded={receivingPager.expanded}
+              onToggle={receivingPager.toggle}
+            />
+          </>
+        ) : (
+          <EmptyState
+            message={receivingSearch.trim()
+              ? `No POs awaiting Receiving match “${receivingSearch.trim()}”.`
+              : 'No POs awaiting Receiving.'}
+          />
+        )}
+      </Card>
+
+      <Card
+        title={`3 · Awaiting GRN (${awaitingGrnAll.length})`}
+        collapsible
+        defaultOpen={awaitingGrnAll.length > 0}
+        actions={
+          <SearchInput
+            value={grnSearch}
+            onChange={setGrnSearch}
+            placeholder="Invoice / PO / GRN number…"
+            className="w-64"
+          />
+        }
+      >
+        {awaitingGrn.length ? (
+          <>
+            <Table headers={['Invoice / PO', 'Party', 'Brand / Container', 'Count', 'Dispatched', 'Dispatched on', '']}>
+              {grnPager.visible.map(renderPoRow)}
+            </Table>
+            <PagerFooter
+              total={grnPager.total}
+              shown={grnPager.visible.length}
+              expanded={grnPager.expanded}
+              onToggle={grnPager.toggle}
+            />
+          </>
+        ) : (
+          <EmptyState
+            message={grnSearch.trim()
+              ? `No POs awaiting a GRN match “${grnSearch.trim()}”.`
+              : "No POs awaiting the party's GRN."}
+          />
+        )}
+      </Card>
+
+      {grnPendingAll.length > 0 && (
+        <Card
+          title={`4 · GRN differences to resolve (${grnPendingAll.length})`}
+          collapsible
+          defaultOpen
+          actions={
+            <SearchInput
+              value={diffSearch}
+              onChange={setDiffSearch}
+              placeholder="Invoice / PO number…"
+              className="w-64"
+            />
+          }
+        >
+          {grnPending.length ? (
+          <Table headers={['Invoice / PO', 'Party', 'Component', 'Receiving', 'GRN', 'Difference', 'Resolve']}>
+            {grnPending.map((po) => {
+              const diffs = (po.differences ?? []).filter((d) => !d.resolution)
+              return diffs.map((d) => (
+                <tr key={`${po.id}-${d.component}`} className="hover:bg-slate-50">
+                  <td className="px-3 py-2 font-mono text-xs font-bold">{poRef(po)}</td>
                   <td className="px-3 py-2">{po.party_name}</td>
-                  <td className="px-3 py-2 text-xs">{po.brand_name} · {po.container_code}</td>
-                  <td className="px-3 py-2">{po.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : po.count_code}</td>
-                  <td className="px-3 py-2 font-semibold">{fmtPcs(po.dispatched_pcs)} pcs</td>
-                  <td className="px-3 py-2 text-xs text-slate-500">{po.created_at.slice(0, 10)}</td>
+                  <td className="px-3 py-2">{COMPONENT_LABEL[d.component]}</td>
+                  <td className="px-3 py-2">{fmtPcs(d.receiving_pcs)}</td>
+                  <td className="px-3 py-2">{fmtPcs(d.grn_pcs)}</td>
+                  <td className="px-3 py-2 font-semibold text-red-700">
+                    {d.difference_pcs > 0 ? '+' : ''}{fmtPcs(d.difference_pcs)}
+                  </td>
                   <td className="px-3 py-2 text-right">
-                    <div className="flex items-center gap-2 justify-end">
-                      {canEditPo(po) && (
-                        <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">
-                          Edit
-                        </Button>
-                      )}
-                      <Button variant="secondary" onClick={() => void openGrn(po)}>Reconcile GRN</Button>
-                      {isAdmin && (
-                        <Button variant="danger" onClick={() => deletePo(po.id)} className="px-2 py-1 text-xs">
-                          Delete
-                        </Button>
-                      )}
+                    <div className="flex justify-end gap-1">
+                      <Button variant="secondary" className="px-2 py-1 text-xs" onClick={() => void resolveDifference(po, d.component, 'ACCEPTED')}>
+                        Accept
+                      </Button>
+                      <Button variant="danger" className="px-2 py-1 text-xs" onClick={() => void resolveDifference(po, d.component, 'WASTAGE')}>
+                        Wastage
+                      </Button>
                     </div>
                   </td>
                 </tr>
-                {expandedPoId === po.id && (
-                  <tr>
-                    <td colSpan={7} className="bg-slate-50 px-4 py-3">
-                      {poLineDetails.has(po.id) ? (
-                        <Table headers={['Brand', 'Container', 'Count', 'Branch / storage', 'Dispatched']}>
-                          {(poLineDetails.get(po.id) ?? []).map((line) => (
-                            <tr key={line.id}>
-                              <td className="px-3 py-2">{line.brand_name}</td>
-                              <td className="px-3 py-2 font-mono text-xs">{line.container_code}</td>
-                              <td className="px-3 py-2">{line.count_code === 'MIX' ? <Badge tone="amber">MIX</Badge> : line.count_code}</td>
-                              <td className="px-3 py-2 text-xs">{line.branch_code} · {line.storage_name}</td>
-                              <td className="px-3 py-2 font-semibold">{fmtPcs(line.dispatched_pcs)} pcs</td>
-                            </tr>
-                          ))}
-                        </Table>
-                      ) : <p className="text-sm text-slate-500">Loading PO items…</p>}
-                    </td>
-                  </tr>
-                )}
-              </Fragment>
-            ))}
+              ))
+            })}
           </Table>
-        ) : (
-          <EmptyState message="No POs are awaiting GRN reconciliation." />
-        )}
-      </Card>
+          ) : (
+            <EmptyState message={`No GRN differences match “${diffSearch.trim()}”.`} />
+          )}
+        </Card>
+      )}
 
       <Modal open={!!editingPo} title={`Edit PO ${editingPo?.po_number ?? ''}`} onClose={() => setEditingPo(null)} wide>
         {editingPo && (
@@ -675,8 +948,8 @@ export default function ModernTradeGrnForm({
             </Table>
             {editPoInvalid && <p className="text-xs font-semibold text-red-600">Add at least one lot and keep dispatch quantities within stock.</p>}
             <div className="rounded border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
-              {editingPo.status === 'RECEIVED'
-                ? 'Editing this reconciled PO reverses its GRN and dispatch safely; reconcile the PO again after saving.'
+              {editingPo.status !== 'DISPATCHED'
+                ? 'Editing this PO reverses its Receiving/GRN and dispatch safely; re-enter Receiving and GRN after saving.'
                 : 'The original dispatch is reversed and re-applied atomically.'}
             </div>
             <div className="flex justify-end gap-2">
@@ -689,22 +962,22 @@ export default function ModernTradeGrnForm({
         )}
       </Modal>
 
-      <Modal open={!!grnPo} title={`${editingGrn ? 'Correct GRN' : 'GRN for'} ${grnPo?.po_number ?? ''}`} onClose={() => setGrnPo(null)} wide>
-        {grnPo && (
+      <Modal open={!!recvPo} title={`${editingRecv ? 'Correct Receiving' : 'Receiving for'} ${recvPo?.po_number ?? ''}`} onClose={() => setRecvPo(null)} wide>
+        {recvPo && (
           <div className="space-y-4">
             <div className="rounded-lg bg-avocado-50 px-4 py-3 text-sm text-avocado-900">
-              Dispatched <b>{fmtPcs(grnPo.dispatched_pcs)} pcs</b>
-              {grnLines.length > 1 && (
-                <span> from <b>{grnLines.length} lots</b>:</span>
+              Dispatched <b>{fmtPcs(recvPo.dispatched_pcs)} pcs</b>
+              {recvLines.length > 1 && (
+                <span> from <b>{recvLines.length} lots</b>:</span>
               )}
-              {grnLines.length <= 1 && (
-                <> of <b>{grnPo.brand_name}</b> · container <b>{grnPo.container_code}</b> · count <b>{grnPo.count_code}</b></>
+              {recvLines.length <= 1 && (
+                <> of <b>{recvPo.brand_name}</b> · container <b>{recvPo.container_code}</b> · count <b>{recvPo.count_code}</b></>
               )}{' '}
-              → <b>{grnPo.party_name}</b> ({grnPo.branch_name}/{grnPo.storage_name})
+              → <b>{recvPo.party_name}</b> ({recvPo.branch_name}/{recvPo.storage_name})
             </div>
-            {grnLines.length > 0 && (
+            {recvLines.length > 0 && (
               <Table headers={['Brand', 'Container', 'Count', 'Branch / Storage', 'Dispatched']}>
-                {grnLines.map((l) => (
+                {recvLines.map((l) => (
                   <tr key={l.id} className="hover:bg-slate-50">
                     <td className="px-3 py-2 text-xs">{l.brand_name}</td>
                     <td className="px-3 py-2 font-mono text-xs">{l.container_code}</td>
@@ -719,98 +992,141 @@ export default function ModernTradeGrnForm({
             )}
             <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
               <Field label="Invoice number (Tally)" hint="Optional — update Tally ref.">
-                <Input value={grnInvoice} onChange={(e) => setGrnInvoice(e.target.value)} placeholder="e.g. INV-2026-001" />
+                <Input value={recvInvoice} onChange={(e) => setRecvInvoice(e.target.value)} placeholder="e.g. INV-2026-001" />
               </Field>
-              <Field label="Accepted / received pcs" hint="Finalized as delivered.">
-                <Input type="number" min="0" value={received} onChange={(e) => setReceived(e.target.value)} />
+              <Field label="Accepted pcs" hint="What we physically received back.">
+                <Input type="number" min="0" value={recvAccepted} onChange={(e) => setRecvAccepted(e.target.value)} />
               </Field>
               <Field label="QC tested loss pcs" hint="Written off permanently as QC loss.">
-                <Input type="number" min="0" value={qcLoss} onChange={(e) => setQcLoss(e.target.value)} />
+                <Input type="number" min="0" value={recvQc} onChange={(e) => setRecvQc(e.target.value)} />
               </Field>
               <Field label="Returned pcs" hint="Booked back to the same container under MIX.">
-                <Input type="number" min="0" value={returned} onChange={(e) => setReturned(e.target.value)} />
+                <Input type="number" min="0" value={recvReturned} onChange={(e) => setRecvReturned(e.target.value)} />
               </Field>
             </div>
-            <Field label="GRN date">
-              <Input type="date" value={grnDate} onChange={(e) => setGrnDate(e.target.value)} />
+            <Field label="Receiving date">
+              <Input type="date" value={recvDate} onChange={(e) => setRecvDate(e.target.value)} />
             </Field>
             <div
               className={`rounded-lg px-4 py-3 text-sm font-semibold ${
-                grnBalanced ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'
+                recvBalanced ? 'bg-emerald-50 text-emerald-800' : 'bg-red-50 text-red-700'
               }`}
             >
-              {fmtPcs(nReceived)} + {fmtPcs(nQc)} + {fmtPcs(nReturned)} = {fmtPcs(sum)} pcs vs dispatched{' '}
-              {fmtPcs(grnPo.dispatched_pcs)} pcs — {grnBalanced ? 'balanced ✔' : 'must match exactly'}
-              {nReturned > 0 && grnBalanced && (
+              {fmtPcs(nRecvAccepted)} + {fmtPcs(nRecvQc)} + {fmtPcs(nRecvReturned)} = {fmtPcs(recvSum)} pcs vs dispatched{' '}
+              {fmtPcs(recvPo.dispatched_pcs)} pcs — {recvBalanced ? 'balanced ✔' : 'must match exactly'}
+              {nRecvReturned > 0 && recvBalanced && (
                 <div className="mt-1 text-xs font-medium">
-                  ↳ {fmtPcs(nReturned)} MIX pcs will return to {grnPo.branch_name}/{grnPo.storage_name} on{' '}
-                  container {grnPo.container_code}.
+                  ↳ {fmtPcs(nRecvReturned)} MIX pcs will return to {recvPo.branch_name}/{recvPo.storage_name} on{' '}
+                  container {recvPo.container_code}.
                 </div>
               )}
             </div>
             <div className="flex justify-end gap-2">
-              <Button variant="secondary" onClick={() => setGrnPo(null)}>Cancel</Button>
-              <Button onClick={saveGrn} disabled={!grnBalanced || busy}>
-                {busy ? 'Saving…' : editingGrn ? 'Save GRN correction' : 'Save GRN'}
+              <Button variant="secondary" onClick={() => setRecvPo(null)}>Cancel</Button>
+              <Button onClick={saveReceiving} disabled={!recvBalanced || busy}>
+                {busy ? 'Saving…' : editingRecv ? 'Save Receiving correction' : 'Save Receiving'}
               </Button>
             </div>
           </div>
         )}
       </Modal>
 
-      {(pos ?? []).some((p) => p.status === 'RECEIVED') && (
-        <Card title="Recently reconciled POs">
-          <Table headers={['PO #', 'Party', 'Container', 'GRN date', 'Dispatched', 'Received', 'QC loss', 'Returned → MIX', 'Status', 'Actions']}>
-            {(pos ?? [])
-              .filter((p) => p.status === 'RECEIVED')
-              .slice(0, 10)
-              .map((po) => (
-                <tr key={po.id} className="hover:bg-slate-50">
-                  <td className="px-3 py-2 font-mono text-xs">{po.po_number}</td>
-                  <td className="px-3 py-2">{po.party_name}</td>
-                  <td className="px-3 py-2 text-xs">{po.container_code}</td>
-                  <td className="px-3 py-2 text-xs">{po.grn_date ?? po.received_at?.slice(0, 10) ?? '—'}</td>
-                  <td className="px-3 py-2">{fmtPcs(po.dispatched_pcs)}</td>
-                  <td className="px-3 py-2">{fmtPcs(po.received_pcs)}</td>
-                  <td className="px-3 py-2 text-red-700">{fmtPcs(po.qc_loss_pcs)}</td>
-                  <td className="px-3 py-2 text-amber-700">{fmtPcs(po.returned_pcs)}</td>
-                  <td className="px-3 py-2"><Badge tone="green">RECEIVED</Badge></td>
-                  <td className="px-3 py-2 text-right">
-                    <div className="flex justify-end gap-1">
-                      {isAdmin && (
-                        <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">
-                          Edit PO
-                        </Button>
-                      )}
-                      {canEditGrn(po) && (
-                        <Button variant="ghost" onClick={() => void openGrnEdit(po)} className="px-2 py-1 text-xs">Edit GRN</Button>
-                      )}
-                      {isAdmin && (
-                        <>
-                          <Button
-                            variant="danger"
-                            className="px-2 py-1 text-xs"
-                            onClick={async () => {
-                              if (!window.confirm(`Delete the GRN for PO ${po.po_number}? This reverses the receipt but leaves the PO awaiting reconciliation.`)) return
-                              try {
-                                await httpClient.po.deleteReceipt(po.id)
-                                toast('success', 'GRN deleted; the PO is awaiting reconciliation again.')
-                                refreshPos()
-                                refreshInv()
-                                onSaved()
-                              } catch (error) {
-                                toast('error', error instanceof Error ? error.message : 'Could not delete GRN.')
-                              }
-                            }}
-                          >Delete GRN</Button>
-                          <Button variant="danger" onClick={() => void deletePo(po.id)} className="px-2 py-1 text-xs">Delete PO</Button>
-                        </>
-                      )}
-                    </div>
-                  </td>
-                </tr>
-              ))}
+      <Modal open={!!grnPo} title={`GRN for ${grnPo?.po_number ?? ''}`} onClose={() => setGrnPo(null)} wide>
+        {grnPo && (
+          <div className="space-y-4">
+            <div className="rounded-lg bg-avocado-50 px-4 py-3 text-sm text-avocado-900">
+              Dispatched <b>{fmtPcs(grnPo.dispatched_pcs)} pcs</b> → <b>{grnPo.party_name}</b> ({grnPo.branch_name}/{grnPo.storage_name})
+              <div className="mt-1 text-xs">
+                Our Receiving: accepted <b>{fmtPcs(grnPo.received_pcs)}</b> · QC <b>{fmtPcs(grnPo.qc_loss_pcs)}</b> · returned <b>{fmtPcs(grnPo.returned_pcs)}</b>
+              </div>
+            </div>
+            <div className="grid grid-cols-1 gap-4 md:grid-cols-4">
+              <Field label="GRN number" hint="The party's GRN reference.">
+                <Input value={grnNumber} onChange={(e) => setGrnNumber(e.target.value)} placeholder="e.g. GRN-2026-001" />
+              </Field>
+              <Field label="Accepted pcs" hint="What the party's GRN says.">
+                <Input type="number" min="0" value={grnAccepted} onChange={(e) => setGrnAccepted(e.target.value)} />
+              </Field>
+              <Field label="QC loss pcs" hint="What the party's GRN says.">
+                <Input type="number" min="0" value={grnQc} onChange={(e) => setGrnQc(e.target.value)} />
+              </Field>
+              <Field label="Returned pcs" hint="What the party's GRN says.">
+                <Input type="number" min="0" value={grnReturned} onChange={(e) => setGrnReturned(e.target.value)} />
+              </Field>
+            </div>
+            <Field label="GRN date">
+              <Input type="date" value={grnDate} onChange={(e) => setGrnDate(e.target.value)} />
+            </Field>
+            <div className="rounded-lg bg-slate-50 px-4 py-3 text-xs text-slate-700">
+              The GRN is verified against our Receiving record. Any component that differs becomes a pending
+              difference you resolve as <b>Accepted</b> or <b>Wastage</b> after saving.
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button variant="secondary" onClick={() => setGrnPo(null)}>Cancel</Button>
+              <Button onClick={saveGrn} disabled={busy}>
+                {busy ? 'Saving…' : 'Save GRN'}
+              </Button>
+            </div>
+          </div>
+        )}
+      </Modal>
+
+      {reconciledAll.length > 0 && (
+        <Card
+          title={`Reconciled POs (${reconciledAll.length})`}
+          collapsible
+          defaultOpen={false}
+          actions={
+            <SearchInput
+              value={reconciledSearch}
+              onChange={setReconciledSearch}
+              placeholder="Invoice / PO / GRN number…"
+              className="w-64"
+            />
+          }
+        >
+          <Table headers={['Invoice / PO', 'Party', 'Container', 'GRN date', 'Dispatched', 'Received', 'QC loss', 'Returned → MIX', 'Status', 'Actions']}>
+            {reconciledPager.visible.map((po) => (
+              <tr key={po.id} className="hover:bg-slate-50">
+                <td className="px-3 py-2 font-mono text-xs font-bold">
+                  <button type="button" className="text-avocado-700 underline hover:text-avocado-900" onClick={() => void togglePoLines(po)}>
+                    {poRef(po)}
+                  </button>
+                </td>
+                <td className="px-3 py-2">{po.party_name}</td>
+                <td className="px-3 py-2 text-xs">{po.container_code}</td>
+                <td className="px-3 py-2 text-xs">{po.grn_date ?? po.received_at?.slice(0, 10) ?? '—'}</td>
+                <td className="px-3 py-2">{fmtPcs(po.dispatched_pcs)}</td>
+                <td className="px-3 py-2">{fmtPcs(po.received_pcs)}</td>
+                <td className="px-3 py-2 text-red-700">{fmtPcs(po.qc_loss_pcs)}</td>
+                <td className="px-3 py-2 text-amber-700">{fmtPcs(po.returned_pcs)}</td>
+                <td className="px-3 py-2"><Badge tone={STATUS_TONE[po.status] ?? 'slate'}>{STATUS_LABEL[po.status] ?? po.status}</Badge></td>
+                <td className="px-3 py-2 text-right">
+                  <div className="flex justify-end gap-1">
+                    {isAdmin && (
+                      <Button variant="ghost" onClick={() => void openPoEdit(po)} className="px-2 py-1 text-xs">Edit PO</Button>
+                    )}
+                    {canEditReceiving(po) && (
+                      <Button variant="ghost" onClick={() => void openReceivingEdit(po)} className="px-2 py-1 text-xs">Edit Receiving</Button>
+                    )}
+                    {isAdmin && (
+                      <Button variant="danger" onClick={() => deletePo(po.id)} className="px-2 py-1 text-xs">Delete PO</Button>
+                    )}
+                  </div>
+                </td>
+              </tr>
+            ))}
           </Table>
+          {reconciled.length ? (
+            <PagerFooter
+              total={reconciledPager.total}
+              shown={reconciledPager.visible.length}
+              expanded={reconciledPager.expanded}
+              onToggle={reconciledPager.toggle}
+            />
+          ) : (
+            <EmptyState message={`No reconciled POs match “${reconciledSearch.trim()}”.`} />
+          )}
         </Card>
       )}
     </div>

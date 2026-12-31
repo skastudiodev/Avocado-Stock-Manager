@@ -42,7 +42,7 @@ const ALL_TABS: Array<{ id: Tab; label: string; icon: string; roles: UserRole[] 
   { id: 'sales', label: 'Sales', icon: '💵', roles: ['ADMIN', 'OPERATOR'] },
   { id: 'wastage', label: 'Wastage', icon: '🗑', roles: ['ADMIN', 'OPERATOR'] },
   { id: 'users', label: 'Users', icon: '👥', roles: ['ADMIN'] },
-  { id: 'masters', label: 'Masters & Backups', icon: '⚙️', roles: ['ADMIN'] },
+  { id: 'masters', label: 'Masters & Backups', icon: '⚙️', roles: ['ADMIN', 'OPERATOR'] },
 ]
 
 type UserRole = 'ADMIN' | 'OPERATOR' | 'VIEWER'

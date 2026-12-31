@@ -23,7 +23,12 @@ import type {
   PoLineRow,
   PackType,
   PoDispatchInput,
-  PoReceiptInput,
+  PoReceivingInput,
+  PoGrnInput,
+  MixPackConversionInput,
+  PoGrnDifference,
+  GrnComponent,
+  GrnResolution,
   SaleInput,
   SaleLegacyInput,
   StockFilters,
@@ -51,6 +56,11 @@ interface InventoryKey {
   pack_type: PackType
 }
 
+/** Whole packages physically held by a lot (MIX stock counted in boxes/crates). */
+function roundPacks(packs: number): number {
+  return Math.round(packs * 100) / 100
+}
+
 function findInventoryRow(key: InventoryKey): InventoryRow | undefined {
   return get<InventoryRow>(
     `SELECT * FROM inventory
@@ -69,7 +79,10 @@ function findInventoryRow(key: InventoryKey): InventoryRow | undefined {
   )
 }
 
-/** Add delta (signed) to the balance row for a key, creating it when needed. */
+/**
+ * Add a signed pcs delta to a lot. Packs are left untouched — flows that
+ * physically move boxes/crates use applyPackBalance instead.
+ */
 function applyDelta(key: InventoryKey, delta: number): InventoryRow {
   const d = roundPcs(delta)
   const existing = findInventoryRow(key)
@@ -338,23 +351,56 @@ interface ImportReceiptRow {
   container_code: string
   line_count?: number
   total_pcs?: number
+  /** Whole 4kg boxes received on this receipt (BOX_4KG + MIX_BOX). */
+  total_boxes?: number
+  /** Whole 10kg crates received on this receipt (CRATE_10KG + MIX_CRATE). */
+  total_crates?: number
+  /** Loose / repacked pieces received (no pack unit). */
+  total_loose_pcs?: number
+  storage_name?: string
+  branch_name?: string
 }
 
 export interface ImportReceiptDetail extends ImportReceiptRow {
   lines: StockMovement[]
 }
 
-export function listImportReceipts(): ImportReceiptRow[] {
+/**
+ * Recent import receipts — one row per receipt (import), with the receipt's
+ * own pack totals so the history reads in boxes / crates instead of raw pcs.
+ */
+export function listImportReceipts(filters: { search?: string; limit?: number } = {}): ImportReceiptRow[] {
+  const where: string[] = []
+  const p: Record<string, unknown> = {}
+  if (filters.search) {
+    where.push(`(c.container_code LIKE $search ESCAPE '\\' OR IFNULL(b.name,'') LIKE $search ESCAPE '\\' OR IFNULL(r.notes,'') LIKE $search ESCAPE '\\' OR IFNULL(br.name,'') LIKE $search ESCAPE '\\' OR IFNULL(sl.name,'') LIKE $search ESCAPE '\\')`)
+    p.search = likeParam(filters.search)
+  }
   return all<ImportReceiptRow>(
-    `SELECT r.*, c.brand_id, c.container_code,
+    `SELECT r.*, c.brand_id, c.container_code, b.name AS brand_name,
+            br.name AS branch_name, sl.name AS storage_name,
             (SELECT COUNT(*) FROM stock_movements m
               WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL) AS line_count,
             (SELECT COALESCE(SUM(m.delta_pcs), 0) FROM stock_movements m
-              WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL) AS total_pcs
+              WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL) AS total_pcs,
+            (SELECT COALESCE(SUM(COALESCE(m.pack_qty, 0)), 0) FROM stock_movements m
+              WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL
+                AND m.pack_type IN ('BOX_4KG','MIX_BOX')) AS total_boxes,
+            (SELECT COALESCE(SUM(COALESCE(m.pack_qty, 0)), 0) FROM stock_movements m
+              WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL
+                AND m.pack_type IN ('CRATE_10KG','MIX_CRATE')) AS total_crates,
+            (SELECT COALESCE(SUM(m.delta_pcs), 0) FROM stock_movements m
+              WHERE m.txn_group = r.id AND m.movement_type = 'IMPORT' AND m.voided_at IS NULL
+                AND m.pack_type IN ('LOOSE_KG','REPACK_MIX')) AS total_loose_pcs
        FROM import_receipts r
        JOIN containers c ON c.id = r.container_id
+       LEFT JOIN brands b ON b.id = c.brand_id
+       LEFT JOIN branches br ON br.id = r.branch_id
+       LEFT JOIN storage_locations sl ON sl.id = r.storage_location_id
+      ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
       ORDER BY r.movement_date DESC, r.created_at DESC
-      LIMIT 500`,
+      LIMIT $limit`,
+    { ...p, limit: filters.limit ?? 500 },
   )
 }
 
@@ -812,12 +858,13 @@ export function dispatchAgainstPo(input: PoDispatchInput, userId?: number): Muta
 }
 
 /**
- * MT GRN RECONCILE: received (finalizes PO), qc loss (permanent write-off),
- * returns → added back to SAME container/branch/storage under MIX + REPACK_MIX.
- * received + qc + returned must equal dispatched.
+ * MT RECEIVING (step 2 of 3): the operator records what physically came back —
+ * accepted + QC loss + returned must equal dispatched. Returns re-enter stock on
+ * the SAME container/branch/storage under MIX + REPACK_MIX.
+ * The PO then waits for the party's GRN (step 3).
  */
-export function recordPoReceipt(input: PoReceiptInput, userId?: number): MutationResult {
-  const backup = createBackupSafe('before-po-receipt')
+export function recordPoReceiving(input: PoReceivingInput, userId?: number): MutationResult {
+  const backup = createBackupSafe('before-po-receiving')
   return transact(() => {
     const po = get<PurchaseOrderAuditRow>(
       `SELECT * FROM mt_purchase_orders WHERE id = $id`,
@@ -825,18 +872,20 @@ export function recordPoReceipt(input: PoReceiptInput, userId?: number): Mutatio
     )
     if (!po) throw new LedgerError(`PO #${input.po_id} not found`)
     if (po.voided_at) throw new LedgerError(`PO "${po.po_number}" has been voided.`)
-    if (po.status !== 'DISPATCHED') throw new LedgerError(`PO "${po.po_number}" is already reconciled.`)
+    if (po.status !== 'DISPATCHED') {
+      throw new LedgerError(`PO "${po.po_number}" already has a Receiving record.`)
+    }
 
     const received = roundPcs(input.received_pcs)
     const qc = roundPcs(input.qc_loss_pcs)
     const returned = roundPcs(input.returned_pcs)
     if ([received, qc, returned].some((n) => n < 0)) {
-      throw new LedgerError('Receipt values cannot be negative.')
+      throw new LedgerError('Receiving values cannot be negative.')
     }
     const total = received + qc + returned
     if (total !== po.dispatched_pcs) {
       throw new LedgerError(
-        `GRN must reconcile: received (${received}) + QC loss (${qc}) + returned (${returned}) ` +
+        `Receiving must balance: accepted (${received}) + QC loss (${qc}) + returned (${returned}) ` +
           `= ${total}, but dispatched was ${po.dispatched_pcs} pcs.`,
       )
     }
@@ -913,6 +962,458 @@ export function recordPoReceipt(input: PoReceiptInput, userId?: number): Mutatio
       { id: po.id, r: received, q: qc, ret: returned, inv: (input.invoice_number ?? '').trim() || null, user: userId ?? null },
     )
     return { ok: true, backup: backup.name }
+  })
+}
+
+/**
+ * MT GRN (step 3 of 3): the party raises its own GRN against our dispatch. We
+ * verify it against our Receiving record. Any component that disagrees becomes a
+ * pending difference the operator must accept or write off as wastage.
+ */
+export function recordPoGrn(input: PoGrnInput, userId?: number): MutationResult & { pending_differences?: number } {
+  const backup = createBackupSafe('before-po-grn')
+  return transact(() => {
+    const po = get<PurchaseOrderAuditRow>(
+      `SELECT * FROM mt_purchase_orders WHERE id = $id`,
+      { id: input.po_id },
+    )
+    if (!po) throw new LedgerError(`PO #${input.po_id} not found`)
+    if (po.voided_at) throw new LedgerError(`PO "${po.po_number}" has been voided.`)
+    if (po.status !== 'RECEIVED' && po.status !== 'GRN_PENDING') {
+      throw new LedgerError(`PO "${po.po_number}" still needs its Receiving record before a GRN.`)
+    }
+    if (po.status === 'GRN_PENDING') {
+      throw new LedgerError(
+        `PO "${po.po_number}" already has a GRN with unresolved differences. Resolve them first.`,
+      )
+    }
+
+    const grnNumber = (input.grn_number ?? '').trim() || null
+    const received = roundPcs(input.received_pcs)
+    const qc = roundPcs(input.qc_loss_pcs)
+    const returned = roundPcs(input.returned_pcs)
+    if ([received, qc, returned].some((n) => n < 0)) {
+      throw new LedgerError('GRN values cannot be negative.')
+    }
+
+    const components: Array<{ component: GrnComponent; receiving: number; grn: number }> = [
+      { component: 'ACCEPTED', receiving: po.received_pcs, grn: received },
+      { component: 'QC', receiving: po.qc_loss_pcs, grn: qc },
+      { component: 'RETURNED', receiving: po.returned_pcs, grn: returned },
+    ]
+    const diffs = components.filter((c) => c.grn !== c.receiving)
+
+    run(
+      `UPDATE mt_purchase_orders
+          SET grn_number = $number, grn_received_pcs = $r, grn_qc_loss_pcs = $q,
+              grn_returned_pcs = $ret, grn_date = $date,
+              grn_recorded_at = datetime('now'), grn_recorded_by = $user,
+              status = $status
+        WHERE id = $id`,
+      {
+        id: po.id, number: grnNumber, r: received, q: qc, ret: returned,
+        date: input.movement_date, user: userId ?? null,
+        status: diffs.length ? 'GRN_PENDING' : 'RECONCILED',
+      },
+    )
+    if (diffs.length) {
+      for (const d of diffs) {
+        run(
+          `INSERT INTO mt_po_grn_differences
+             (po_id, component, receiving_pcs, grn_pcs, difference_pcs)
+           VALUES ($po, $component, $receiving, $grn, $diff)
+           ON CONFLICT (po_id, component) DO UPDATE SET
+             receiving_pcs = excluded.receiving_pcs,
+             grn_pcs = excluded.grn_pcs,
+             difference_pcs = excluded.difference_pcs,
+             resolution = NULL, resolved_at = NULL, resolved_by = NULL`,
+          {
+            po: po.id, component: d.component, receiving: d.receiving, grn: d.grn,
+            diff: d.grn - d.receiving,
+          },
+        )
+      }
+    }
+    auditCorrection('MT_GRN', po.id, 'RECORDED', userId, po, getPurchaseOrderSnapshot(po.id))
+    return { ok: true, backup: backup.name, pending_differences: diffs.length }
+  })
+}
+
+/**
+ * Resolve one pending GRN-vs-Receiving difference.
+ *   ACCEPTED — the party's figure becomes the book of record; a RETURNED
+ *              variance adjusts the MIX return stock to match it.
+ *   WASTAGE  — the party's figure stands and the gap is written off as wastage;
+ *              the saved Receiving record is never rewritten.
+ */
+export function resolvePoGrnDifference(
+  poId: number,
+  component: GrnComponent,
+  resolution: GrnResolution,
+  movementDate: string,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  if (userRole === 'VIEWER') throw new LedgerError('Viewers cannot resolve GRN differences.')
+  const backup = createBackupSafe('before-grn-difference')
+  return transact(() => {
+    const po = get<PurchaseOrderAuditRow>(
+      `SELECT * FROM mt_purchase_orders WHERE id = $id`,
+      { id: poId },
+    )
+    if (!po) throw new LedgerError(`PO #${poId} not found`)
+    if (po.voided_at) throw new LedgerError('Cannot resolve a difference on a voided purchase order.')
+    if (po.status !== 'GRN_PENDING') throw new LedgerError('This PO has no pending GRN difference.')
+
+    const diff = get<{ po_id: number; component: GrnComponent; receiving_pcs: number; grn_pcs: number; difference_pcs: number; resolution: string | null }>(
+      `SELECT * FROM mt_po_grn_differences WHERE po_id = $po AND component = $component`,
+      { po: poId, component },
+    )
+    if (!diff) throw new LedgerError(`No pending ${component} difference on PO "${po.po_number}".`)
+    if (diff.resolution) throw new LedgerError(`The ${component} difference is already resolved.`)
+
+    const gap = Math.abs(diff.difference_pcs)
+    const key: InventoryKey = {
+      brand_id: po.brand_id,
+      container_id: po.container_id,
+      branch_id: po.branch_id,
+      storage_location_id: po.storage_location_id,
+      count_code: MIX,
+      pack_type: 'REPACK_MIX',
+    }
+
+    if (component === 'RETURNED' && resolution === 'ACCEPTED') {
+      // Make our books match the party's GRN: add or remove the returned MIX pcs.
+      if (diff.difference_pcs !== 0) {
+        applyDelta(key, diff.difference_pcs)
+        insertMovement({
+          movement_type: 'MT_RETURN_MIX',
+          brand_id: po.brand_id,
+          container_id: po.container_id,
+          to_branch_id: po.branch_id,
+          to_storage_id: po.storage_location_id,
+          party_id: po.party_id,
+          po_id: poId,
+          count_code: MIX,
+          pack_type: 'REPACK_MIX',
+          pack_qty: Math.abs(diff.difference_pcs),
+          delta_pcs: diff.difference_pcs,
+          reason: `GRN ${po.grn_number ?? po.po_number} accepted — returned MIX adjusted by ${diff.difference_pcs} pcs`,
+          movement_date: movementDate,
+          created_by_user_id: userId,
+        })
+      }
+    } else if (gap > 0) {
+      // WASTAGE: the excess we hold (if any) is written off; a shortfall we never
+      // received is booked as a loss without inventing stock.
+      const held = get<{ qty_pcs: number }>(
+        `SELECT qty_pcs FROM inventory
+          WHERE container_id = $c AND branch_id = $b AND storage_location_id = $s
+            AND count_code = $count AND pack_type = $pack`,
+        { c: key.container_id, b: key.branch_id, s: key.storage_location_id, count: key.count_code, pack: key.pack_type },
+      )
+      const removable = component === 'RETURNED' ? Math.min(gap, held?.qty_pcs ?? 0) : 0
+      if (removable > 0) applyDelta(key, -removable)
+      insertMovement({
+        movement_type: 'WASTAGE',
+        brand_id: po.brand_id,
+        container_id: po.container_id,
+        from_branch_id: removable > 0 ? po.branch_id : null,
+        from_storage_id: removable > 0 ? po.storage_location_id : null,
+        party_id: po.party_id,
+        po_id: poId,
+        count_code: po.count_code,
+        pack_type: 'LOOSE_KG',
+        pack_qty: gap,
+        delta_pcs: -removable,
+        reason: `GRN difference (${component}) written off — PO ${po.po_number}`,
+        movement_date: movementDate,
+        created_by_user_id: userId,
+      })
+    }
+
+    run(
+      `UPDATE mt_po_grn_differences
+          SET resolution = $resolution, resolved_at = datetime('now'), resolved_by = $user
+        WHERE po_id = $po AND component = $component`,
+      { resolution, user: userId, po: poId, component },
+    )
+
+    const remaining = get<{ n: number }>(
+      `SELECT COUNT(*) AS n FROM mt_po_grn_differences
+        WHERE po_id = $po AND resolution IS NULL`,
+      { po: poId },
+    )
+    if (!remaining?.n) {
+      run(
+        `UPDATE mt_purchase_orders SET status = 'RECONCILED', grn_reconciled_at = datetime('now'),
+                grn_reconciled_by = $user WHERE id = $po`,
+        { user: userId, po: poId },
+      )
+    }
+    auditCorrection('MT_GRN', poId, `DIFFERENCE_${resolution}`, userId, diff, getPurchaseOrderSnapshot(poId))
+    return { ok: true, backup: backup.name }
+  })
+}
+
+/** Correct a Receiving record (owner within 3 days, admin anytime). */
+export function editPoReceiving(
+  poId: number,
+  input: Omit<PoReceivingInput, 'po_id'>,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  const currentPo = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+  if (!currentPo) throw new LedgerError(`PO #${poId} not found`)
+  if (currentPo.voided_at) throw new LedgerError('Cannot edit a Receiving on a voided purchase order.')
+  if (currentPo.status !== 'RECEIVED') {
+    throw new LedgerError('Only a Receiving that has no GRN yet can be corrected.')
+  }
+  assertCorrectionPermission(
+    currentPo.received_at ?? currentPo.created_at,
+    currentPo.received_by_user_id ?? currentPo.created_by_user_id,
+    userId,
+    userRole,
+    'edit',
+  )
+  const backup = createBackupSafe('before-receiving-correction')
+  return transact(() => {
+    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    if (!po) throw new LedgerError(`PO #${poId} not found`)
+    const before = getPurchaseOrderSnapshot(poId)
+    const received = roundPcs(input.received_pcs)
+    const qc = roundPcs(input.qc_loss_pcs)
+    const returned = roundPcs(input.returned_pcs)
+    if ([received, qc, returned].some((n) => n < 0)) throw new LedgerError('Receiving values cannot be negative.')
+    if (received + qc + returned !== po.dispatched_pcs) {
+      throw new LedgerError(
+        `Receiving must balance: accepted (${received}) + QC loss (${qc}) + returned (${returned}) ` +
+          `must equal dispatched (${po.dispatched_pcs}) pcs.`,
+      )
+    }
+
+    reversePoReceipt(poId, userId)
+    if (received > 0) {
+      insertMovement({
+        movement_type: 'MT_RECEIVED',
+        brand_id: po.brand_id,
+        container_id: po.container_id,
+        party_id: po.party_id,
+        po_id: po.id,
+        count_code: po.count_code,
+        pack_type: 'LOOSE_KG',
+        pack_qty: received,
+        delta_pcs: 0,
+        movement_date: input.movement_date,
+        created_by_user_id: userId,
+        invoice_number: input.invoice_number ?? null,
+      })
+    }
+    if (qc > 0) {
+      insertMovement({
+        movement_type: 'MT_QC_LOSS',
+        brand_id: po.brand_id,
+        container_id: po.container_id,
+        party_id: po.party_id,
+        po_id: po.id,
+        count_code: po.count_code,
+        pack_type: 'LOOSE_KG',
+        pack_qty: qc,
+        delta_pcs: 0,
+        reason: 'QC',
+        movement_date: input.movement_date,
+        created_by_user_id: userId,
+      })
+    }
+    if (returned > 0) {
+      applyDelta(
+        {
+          brand_id: po.brand_id,
+          container_id: po.container_id,
+          branch_id: po.branch_id,
+          storage_location_id: po.storage_location_id,
+          count_code: MIX,
+          pack_type: 'REPACK_MIX',
+        },
+        returned,
+      )
+      insertMovement({
+        movement_type: 'MT_RETURN_MIX',
+        brand_id: po.brand_id,
+        container_id: po.container_id,
+        to_branch_id: po.branch_id,
+        to_storage_id: po.storage_location_id,
+        party_id: po.party_id,
+        po_id: po.id,
+        count_code: MIX,
+        pack_type: 'REPACK_MIX',
+        pack_qty: returned,
+        delta_pcs: returned,
+        movement_date: input.movement_date,
+        created_by_user_id: userId,
+      })
+    }
+    const invoice = input.invoice_number === undefined
+      ? po.invoice_number
+      : ((input.invoice_number ?? '').trim() || null)
+    run(
+      `UPDATE mt_purchase_orders
+          SET received_pcs = $received, qc_loss_pcs = $qc, returned_pcs = $returned,
+              invoice_number = $invoice, status = 'RECEIVED', received_at = $received_at,
+              received_by_user_id = $received_by, received_modified_at = datetime('now'),
+              received_modified_by = $user
+        WHERE id = $id`,
+      {
+        id: poId, received, qc, returned, invoice, user: userId,
+        received_at: po.received_at, received_by: po.received_by_user_id,
+      },
+    )
+    auditCorrection('MT_GRN', poId, 'CORRECTED', userId, before, getPurchaseOrderSnapshot(poId))
+    return { ok: true, backup: backup.name }
+  })
+}
+
+/** Delete a Receiving record (admin only) — the PO goes back to awaiting Receiving. */
+export function deletePoReceiving(
+  poId: number,
+  userId: number,
+  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
+): MutationResult {
+  if (userRole !== 'ADMIN') throw new LedgerError('Only admins can delete a Receiving record.')
+  const backup = createBackupSafe('before-receiving-void')
+  return transact(() => {
+    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
+    if (!po) throw new LedgerError(`PO #${poId} not found`)
+    if (po.voided_at) throw new LedgerError('Cannot delete a Receiving on a voided purchase order.')
+    if (po.status !== 'RECEIVED' || !po.received_at) throw new LedgerError('This PO has no Receiving record to delete.')
+    assertCorrectionPermission(po.received_at, po.received_by_user_id, userId, userRole, 'void')
+    const before = getPurchaseOrderSnapshot(poId)
+    reversePoReceipt(poId, userId)
+    auditCorrection('MT_GRN', poId, 'VOIDED', userId, before, getPurchaseOrderSnapshot(poId))
+    return { ok: true, backup: backup.name }
+  })
+}
+
+/**
+ * MIX PACK CONVERSION: move MIX stock between loose pcs and physical
+ * boxes / crates. Unknown-count packs are tracked in whole packages
+ * (qty_packs) with pcs_per_pack recorded so the operator never has to guess a
+ * count; converting back to pcs uses that same physical figure.
+ */
+export function convertMixPackStock(
+  input: MixPackConversionInput,
+  userId?: number,
+): MutationResult & { converted_pcs?: number; converted_packs?: number } {
+  const backup = createBackupSafe('before-mix-pack-conversion')
+  return transact(() => {
+    const src = getInventoryById(input.inventory_id)
+    if (!isMix(src.count_code)) {
+      throw new LedgerError('Only MIX stock can be converted between pcs and boxes/crates.')
+    }
+
+    const date = input.movement_date
+    const notes = (input.notes ?? '').trim() || null
+
+    if (input.direction === 'TO_PACKS') {
+      const packs = roundPacks(input.packs ?? 0)
+      const perPack = Math.round(Number(input.pcs_per_pack) || 0)
+      if (packs <= 0) throw new LedgerError('Enter how many boxes or crates to pack.')
+      if (perPack <= 0) {
+        throw new LedgerError(
+          'Enter the physical pieces inside one box/crate — MIX stock has no fixed count.',
+        )
+      }
+      const targetPack = input.pack_type === 'MIX_CRATE' ? 'MIX_CRATE' : 'MIX_BOX'
+      const pcs = roundPcs(packs * perPack)
+      if (pcs > src.qty_pcs) {
+        throw new LedgerError(
+          `Only ${src.qty_pcs} MIX pcs available — ${packs} packs × ${perPack} pcs needs ${pcs} pcs.`,
+        )
+      }
+
+      applyDelta(
+        {
+          brand_id: src.brand_id, container_id: src.container_id, branch_id: src.branch_id,
+          storage_location_id: src.storage_location_id, count_code: MIX, pack_type: src.pack_type,
+        },
+        -pcs,
+      )
+      const target = applyDelta(
+        {
+          brand_id: src.brand_id, container_id: src.container_id, branch_id: src.branch_id,
+          storage_location_id: src.storage_location_id, count_code: MIX, pack_type: targetPack,
+        },
+        pcs,
+      )
+      run(
+        `UPDATE inventory
+            SET qty_packs = qty_packs + $packs, pcs_per_pack = $per, updated_at = datetime('now')
+          WHERE id = $id`,
+        { packs, per: perPack, id: target.id },
+      )
+      insertMovement({
+        movement_type: 'ADJUSTMENT',
+        brand_id: src.brand_id, container_id: src.container_id,
+        from_branch_id: src.branch_id, from_storage_id: src.storage_location_id,
+        to_branch_id: src.branch_id, to_storage_id: src.storage_location_id,
+        count_code: MIX, pack_type: targetPack,
+        pack_qty: packs, delta_pcs: 0,
+        reason: `MIX packed into ${packs} ${targetPack === 'MIX_CRATE' ? 'crates' : 'boxes'} @ ${perPack} pcs/pack${notes ? ` — ${notes}` : ''}`,
+        movement_date: date,
+        created_by_user_id: userId ?? null,
+      })
+      return { ok: true, backup: backup.name, converted_pcs: pcs, converted_packs: packs }
+    }
+
+    // TO_PCS — unpack physical boxes/crates back into loose MIX pcs.
+    if (src.pack_type !== 'MIX_BOX' && src.pack_type !== 'MIX_CRATE') {
+      throw new LedgerError('Select a MIX lot that is currently held in boxes or crates.')
+    }
+    const packs = roundPacks(input.packs ?? 0)
+    if (packs <= 0) throw new LedgerError('Enter how many boxes or crates to unpack.')
+    if (packs > (src.qty_packs ?? 0)) {
+      throw new LedgerError(`Only ${src.qty_packs} ${src.pack_type === 'MIX_CRATE' ? 'crates' : 'boxes'} available on this lot.`)
+    }
+    const perPack = Math.round(Number(input.pcs_per_pack) || src.pcs_per_pack || 0)
+    if (perPack <= 0) {
+      throw new LedgerError(
+        'Enter the physical pieces inside one box/crate before unpacking MIX stock.',
+      )
+    }
+    const pcs = roundPcs(packs * perPack)
+    const packUnits = roundPacks(packs)
+    const pcsOut = Math.min(pcs, src.qty_pcs)
+
+    run(
+      `UPDATE inventory
+          SET qty_packs = qty_packs - $packs,
+              qty_pcs = qty_pcs - $pcs,
+              status = CASE WHEN (qty_packs - $packs) <= 0 AND (qty_pcs - $pcs) <= 0
+                            THEN 'EXHAUSTED' ELSE status END,
+              updated_at = datetime('now')
+        WHERE id = $id`,
+      { packs: packUnits, pcs: pcsOut, id: src.id },
+    )
+    const target = applyDelta(
+      {
+        brand_id: src.brand_id, container_id: src.container_id, branch_id: src.branch_id,
+        storage_location_id: src.storage_location_id, count_code: MIX, pack_type: 'REPACK_MIX',
+      },
+      pcsOut,
+    )
+    insertMovement({
+      movement_type: 'ADJUSTMENT',
+      brand_id: src.brand_id, container_id: src.container_id,
+      from_branch_id: src.branch_id, from_storage_id: src.storage_location_id,
+      to_branch_id: src.branch_id, to_storage_id: src.storage_location_id,
+      count_code: MIX, pack_type: 'REPACK_MIX',
+      pack_qty: packUnits, delta_pcs: pcsOut,
+      reason: `MIX unpacked from ${packUnits} ${src.pack_type === 'MIX_CRATE' ? 'crates' : 'boxes'} @ ${perPack} pcs/pack${notes ? ` — ${notes}` : ''}`,
+      movement_date: date,
+      created_by_user_id: userId ?? null,
+    })
+    void target
+    return { ok: true, backup: backup.name, converted_pcs: pcsOut, converted_packs: packUnits }
   })
 }
 
@@ -1455,6 +1956,11 @@ const INV_SELECT = `
     JOIN branches br ON br.id = i.branch_id
     JOIN storage_locations sl ON sl.id = i.storage_location_id`
 
+/** True when a lot physically holds boxes/crates whose piece count is unknown. */
+export function isPackLot(row: { pack_type: string; qty_packs: number }): boolean {
+  return (row.pack_type === 'MIX_BOX' || row.pack_type === 'MIX_CRATE') && row.qty_packs > 0
+}
+
 export function listInventory(filters: StockFilters = {}): InventoryRow[] {
   const where: string[] = []
   const p: Record<string, unknown> = {}
@@ -1463,7 +1969,7 @@ export function listInventory(filters: StockFilters = {}): InventoryRow[] {
   if (filters.branch_id) { where.push('i.branch_id = $branch_id'); p.branch_id = filters.branch_id }
   if (filters.storage_location_id) { where.push('i.storage_location_id = $storage_location_id'); p.storage_location_id = filters.storage_location_id }
   if (filters.count_code) { where.push('i.count_code = $count_code'); p.count_code = filters.count_code }
-  if (!filters.include_zero) where.push('i.qty_pcs > 0')
+  if (!filters.include_zero) where.push('(i.qty_pcs > 0 OR i.qty_packs > 0)')
   if (filters.search) {
     where.push(`(c.container_code LIKE $search ESCAPE '\\' OR b.name LIKE $search ESCAPE '\\')`)
     p.search = likeParam(filters.search)
@@ -1583,6 +2089,10 @@ export interface DashboardData {
     total_qc_loss_pcs: number
     open_pos: number
     mix_stock_pcs: number
+    /** Total 4kg boxes on hand (BOX_4KG + MIX_BOX), counted in boxes. */
+    total_boxes: number
+    /** Total 10kg crates on hand (CRATE_10KG + MIX_CRATE), counted in crates. */
+    total_crates: number
   }
   by_branch: Array<{ branch: string; stock_pcs: number }>
   by_brand: Array<{
@@ -1620,11 +2130,14 @@ export function dashboard(filters: StockFilters = {}): DashboardData {
          (SELECT IFNULL(-SUM(delta_pcs),0) FROM stock_movements WHERE movement_type='WASTAGE' AND voided_at IS NULL) AS total_wastage_pcs,
          (SELECT IFNULL(SUM(pack_qty),0) FROM stock_movements WHERE movement_type='MT_QC_LOSS') AS total_qc_loss_pcs,
          (SELECT COUNT(*) FROM mt_purchase_orders WHERE status='DISPATCHED') AS open_pos,
-         (SELECT IFNULL(SUM(qty_pcs),0) FROM inventory WHERE count_code='MIX') AS mix_stock_pcs`,
+         (SELECT IFNULL(SUM(qty_pcs),0) FROM inventory WHERE count_code='MIX') AS mix_stock_pcs,
+         (SELECT IFNULL(SUM(qty_packs),0) FROM inventory WHERE pack_type IN ('BOX_4KG','MIX_BOX')) AS total_boxes,
+         (SELECT IFNULL(SUM(qty_packs),0) FROM inventory WHERE pack_type IN ('CRATE_10KG','MIX_CRATE')) AS total_crates`,
       fp,
     ) ?? {
       stock_pcs: 0, in_stock_locations: 0, total_received_pcs: 0, total_sold_pcs: 0,
       total_wastage_pcs: 0, total_qc_loss_pcs: 0, open_pos: 0, mix_stock_pcs: 0,
+      total_boxes: 0, total_crates: 0,
     }
 
   const by_branch = all<DashboardData['by_branch'][number]>(
@@ -1772,9 +2285,13 @@ function reversePoReceipt(poId: number, userId?: number): void {
         AND voided_at IS NULL`,
     { id: poId },
   )
+  run(`DELETE FROM mt_po_grn_differences WHERE po_id = $id`, { id: poId })
   run(
     `UPDATE mt_purchase_orders
         SET received_pcs = 0, qc_loss_pcs = 0, returned_pcs = 0,
+            grn_number = NULL, grn_received_pcs = NULL, grn_qc_loss_pcs = NULL,
+            grn_returned_pcs = NULL, grn_date = NULL, grn_recorded_at = NULL,
+            grn_recorded_by = NULL, grn_reconciled_at = NULL, grn_reconciled_by = NULL,
             status = 'DISPATCHED', received_at = NULL, received_by_user_id = NULL,
             received_modified_at = datetime('now'), received_modified_by = $user
       WHERE id = $id`,
@@ -1789,12 +2306,18 @@ export function listPurchaseOrders(filters: StockFilters = {}): MtPurchaseOrder[
   if (filters.container_id) { where.push('po.container_id = $container_id'); p.container_id = filters.container_id }
   if (filters.party_id) { where.push('po.party_id = $party_id'); p.party_id = filters.party_id }
   if (filters.branch_id) { where.push('po.branch_id = $branch_id'); p.branch_id = filters.branch_id }
-  if (filters.search) { where.push(`(po.po_number LIKE $search ESCAPE '\\' OR IFNULL(pt.name,'') LIKE $search ESCAPE '\\')`); p.search = likeParam(filters.search) }
-  return all<MtPurchaseOrder>(
+  if (filters.status) { where.push('po.status = $status'); p.status = filters.status }
+  if (filters.search) {
+    where.push(`(po.po_number LIKE $search ESCAPE '\\' OR IFNULL(pt.name,'') LIKE $search ESCAPE '\\' OR IFNULL(po.invoice_number,'') LIKE $search ESCAPE '\\' OR IFNULL(po.grn_number,'') LIKE $search ESCAPE '\\')`)
+    p.search = likeParam(filters.search)
+  }
+  const pos = all<MtPurchaseOrder>(
     `SELECT po.*, b.name AS brand_name, c.container_code, pt.name AS party_name,
             (SELECT MAX(m.movement_date) FROM stock_movements m
               WHERE m.po_id = po.id AND m.movement_type IN ('MT_RECEIVED','MT_QC_LOSS','MT_RETURN_MIX')
                 AND m.voided_at IS NULL) AS grn_date,
+            IFNULL((SELECT SUM(ABS(d.difference_pcs)) FROM mt_po_grn_differences d
+                     WHERE d.po_id = po.id AND d.resolution IS NULL), 0) AS pending_difference_pcs,
             br.name AS branch_name, sl.name AS storage_name
        FROM mt_purchase_orders po
        JOIN brands b ON b.id = po.brand_id
@@ -1803,10 +2326,31 @@ export function listPurchaseOrders(filters: StockFilters = {}): MtPurchaseOrder[
        JOIN branches br ON br.id = po.branch_id
        JOIN storage_locations sl ON sl.id = po.storage_location_id
        WHERE po.voided_at IS NULL ${where.length ? 'AND ' + where.join(' AND ') : ''}
-      ORDER BY (po.status = 'DISPATCHED') DESC, po.created_at DESC
+      ORDER BY (po.status = 'DISPATCHED') DESC, (po.status = 'RECEIVED') DESC,
+               (po.status = 'GRN_PENDING') DESC, po.created_at DESC
       LIMIT 500`,
     p,
   )
+  if (pos.length) {
+    // ids come from our own query, so inlining them is safe and keeps this a
+    // single round-trip (all() only accepts named params).
+    const ids = pos.map((po) => Number(po.id)).join(',')
+    const diffs = all<PoGrnDifference>(
+      `SELECT po_id, component, receiving_pcs, grn_pcs, difference_pcs,
+              resolution, resolved_at, resolved_by
+         FROM mt_po_grn_differences
+        WHERE po_id IN (${ids})
+        ORDER BY po_id, component`,
+    )
+    const byPo = new Map<number, PoGrnDifference[]>()
+    for (const d of diffs) {
+      const list = byPo.get(d.po_id) ?? []
+      list.push(d)
+      byPo.set(d.po_id, list)
+    }
+    for (const po of pos) po.differences = byPo.get(po.id) ?? []
+  }
+  return pos
 }
 
 export function listPoLines(poId: number): PoLineRow[] {
@@ -1993,150 +2537,7 @@ export function editDispatchedPo(
   })
 }
 
-export function editPoReceipt(
-  poId: number,
-  input: Omit<PoReceiptInput, 'po_id'>,
-  userId: number,
-  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
-): MutationResult {
-  const currentPo = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
-  if (!currentPo) throw new LedgerError(`PO #${poId} not found`)
-  if (currentPo.voided_at) throw new LedgerError('Cannot edit a GRN on a voided purchase order.')
-  if (currentPo.status !== 'RECEIVED' || !currentPo.received_at) {
-    throw new LedgerError('This PO has no reconciled GRN to correct.')
-  }
-  assertCorrectionPermission(
-    currentPo.received_at,
-    currentPo.received_by_user_id,
-    userId,
-    userRole,
-    'edit',
-  )
-  const backup = createBackupSafe('before-grn-correction')
-  return transact(() => {
-    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
-    if (!po) throw new LedgerError(`PO #${poId} not found`)
-    if (po.voided_at) throw new LedgerError('Cannot edit a GRN on a voided purchase order.')
-    if (po.status !== 'RECEIVED' || !po.received_at) throw new LedgerError('This PO has no reconciled GRN to correct.')
-    assertCorrectionPermission(
-      po.received_at,
-      po.received_by_user_id,
-      userId,
-      userRole,
-      'edit',
-    )
-    const before = getPurchaseOrderSnapshot(poId)
-    const received = roundPcs(input.received_pcs)
-    const qc = roundPcs(input.qc_loss_pcs)
-    const returned = roundPcs(input.returned_pcs)
-    if ([received, qc, returned].some((n) => n < 0)) throw new LedgerError('Receipt values cannot be negative.')
-    if (received + qc + returned !== po.dispatched_pcs) {
-      throw new LedgerError(
-        `GRN must reconcile: received (${received}) + QC loss (${qc}) + returned (${returned}) ` +
-          `must equal dispatched (${po.dispatched_pcs}) pcs.`,
-      )
-    }
 
-    reversePoReceipt(poId, userId)
-    if (received > 0) {
-      insertMovement({
-        movement_type: 'MT_RECEIVED',
-        brand_id: po.brand_id,
-        container_id: po.container_id,
-        party_id: po.party_id,
-        po_id: po.id,
-        count_code: po.count_code,
-        pack_type: 'LOOSE_KG',
-        pack_qty: received,
-        delta_pcs: 0,
-        movement_date: input.movement_date,
-        created_by_user_id: userId,
-        invoice_number: input.invoice_number ?? null,
-      })
-    }
-    if (qc > 0) {
-      insertMovement({
-        movement_type: 'MT_QC_LOSS',
-        brand_id: po.brand_id,
-        container_id: po.container_id,
-        party_id: po.party_id,
-        po_id: po.id,
-        count_code: po.count_code,
-        pack_type: 'LOOSE_KG',
-        pack_qty: qc,
-        delta_pcs: 0,
-        reason: 'QC',
-        movement_date: input.movement_date,
-        created_by_user_id: userId,
-      })
-    }
-    if (returned > 0) {
-      applyDelta(
-        {
-          brand_id: po.brand_id,
-          container_id: po.container_id,
-          branch_id: po.branch_id,
-          storage_location_id: po.storage_location_id,
-          count_code: MIX,
-          pack_type: 'REPACK_MIX',
-        },
-        returned,
-      )
-      insertMovement({
-        movement_type: 'MT_RETURN_MIX',
-        brand_id: po.brand_id,
-        container_id: po.container_id,
-        to_branch_id: po.branch_id,
-        to_storage_id: po.storage_location_id,
-        party_id: po.party_id,
-        po_id: po.id,
-        count_code: MIX,
-        pack_type: 'REPACK_MIX',
-        pack_qty: returned,
-        delta_pcs: returned,
-        movement_date: input.movement_date,
-        created_by_user_id: userId,
-      })
-    }
-    const invoice = input.invoice_number === undefined
-      ? po.invoice_number
-      : ((input.invoice_number ?? '').trim() || null)
-    run(
-      `UPDATE mt_purchase_orders
-          SET received_pcs = $received, qc_loss_pcs = $qc, returned_pcs = $returned,
-              invoice_number = $invoice, status = 'RECEIVED', received_at = $received_at,
-              received_by_user_id = $received_by, received_modified_at = datetime('now'),
-              received_modified_by = $user
-        WHERE id = $id`,
-      {
-        id: poId, received, qc, returned, invoice, user: userId,
-        received_at: po.received_at, received_by: po.received_by_user_id,
-      },
-    )
-    auditCorrection('MT_GRN', poId, 'CORRECTED', userId, before, getPurchaseOrderSnapshot(poId))
-    return { ok: true, backup: backup.name }
-  })
-}
-
-export function deletePoReceipt(
-  poId: number,
-  userId: number,
-  userRole: 'ADMIN' | 'OPERATOR' | 'VIEWER',
-): MutationResult {
-  if (userRole !== 'ADMIN') throw new LedgerError('Only admins can delete a GRN.')
-  const backup = createBackupSafe('before-grn-void')
-  return transact(() => {
-    const po = get<PurchaseOrderAuditRow>(`SELECT * FROM mt_purchase_orders WHERE id = $id`, { id: poId })
-    if (!po) throw new LedgerError(`PO #${poId} not found`)
-    if (po.voided_at) throw new LedgerError('Cannot delete a GRN on a voided purchase order.')
-    if (po.status !== 'RECEIVED' || !po.received_at) throw new LedgerError('This PO has no reconciled GRN to delete.')
-    assertCorrectionPermission(po.received_at, po.received_by_user_id, userId, userRole, 'void')
-    const before = getPurchaseOrderSnapshot(poId)
-    reversePoReceipt(poId, userId)
-    auditCorrection('MT_GRN', poId, 'VOIDED', userId, before, getPurchaseOrderSnapshot(poId))
-    return { ok: true, backup: backup.name }
-  })
-}
 
 export function deleteDispatchedPo(poId: number, userId?: number): MutationResult & { restoredLines: PoLineRow[] } {
   const backup = createBackupSafe('before-po-delete')

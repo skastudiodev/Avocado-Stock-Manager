@@ -88,33 +88,169 @@ export function TextArea(props: React.TextareaHTMLAttributes<HTMLTextAreaElement
 // Layout / display
 // ---------------------------------------------------------------------------
 
+/**
+ * Card — full-width panel. Pass `collapsible` to render the title as an
+ * open/close toggle, which keeps long lists (stock, receipts, sales, notes)
+ * from pushing everything else off screen.
+ */
 export function Card({
   title,
   actions,
   children,
   className = '',
   tone = 'default',
+  collapsible = false,
+  defaultOpen = true,
 }: {
   title?: React.ReactNode
   actions?: React.ReactNode
   children: React.ReactNode
   className?: string
   tone?: 'default' | 'subtle'
+  collapsible?: boolean
+  defaultOpen?: boolean
 }) {
+  const [open, setOpen] = useState(defaultOpen)
   const toneStyles = {
     default: 'border-fluent-stroke bg-fluent-card',
     subtle: 'border-amber-200 bg-amber-50',
   }
+  const headerVisible = title || actions
   return (
     <section className={`rounded-fluent-lg border shadow-fluent ${toneStyles[tone]} ${className}`}>
-      {(title || actions) && (
-        <header className="flex items-center justify-between gap-3 border-b border-fluent-stroke px-4 py-3">
-          <h3 className="text-sm font-bold text-avocado-900">{title}</h3>
-          <div className="flex items-center gap-2">{actions}</div>
+      {headerVisible && (
+        <header className={`flex items-center justify-between gap-3 px-4 py-3 ${open ? 'border-b border-fluent-stroke' : ''}`}>
+          {collapsible ? (
+            <button
+              type="button"
+              onClick={() => setOpen((v) => !v)}
+              aria-expanded={open}
+              title={open ? 'Collapse this section' : 'Expand this section'}
+              className="flex min-w-0 flex-1 items-center gap-2 text-left text-sm font-bold text-avocado-900 hover:text-avocado-700"
+            >
+              <span className={`shrink-0 text-[11px] text-avocado-600 transition-transform ${open ? '' : '-rotate-90'}`}>▾</span>
+              <span className="min-w-0 truncate">{title}</span>
+            </button>
+          ) : (
+            <h3 className="text-sm font-bold text-avocado-900">{title}</h3>
+          )}
+          <div className="flex shrink-0 items-center gap-2">
+            {collapsible && (
+              <button
+                type="button"
+                onClick={() => setOpen((v) => !v)}
+                className="rounded-fluent px-2 py-1 text-[11px] font-semibold text-avocado-600 hover:bg-avocado-100"
+              >
+                {open ? '▲ Close' : '▼ Open'}
+              </button>
+            )}
+            {actions}
+          </div>
         </header>
       )}
-      <div className="p-4">{children}</div>
+      {open && <div className="p-4">{children}</div>}
     </section>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Search box + long-list helpers
+// ---------------------------------------------------------------------------
+
+/** Search box with an inline clear button — used to find invoices / POs / lots. */
+export function SearchInput({
+  value,
+  onChange,
+  placeholder = 'Search…',
+  className = '',
+  autoFocus = false,
+}: {
+  value: string
+  onChange: (value: string) => void
+  placeholder?: string
+  className?: string
+  autoFocus?: boolean
+}) {
+  return (
+    <div className={`relative ${className}`}>
+      <span aria-hidden className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-[13px] text-fluent-textTertiary">
+        🔍
+      </span>
+      <Input
+        type="search"
+        autoFocus={autoFocus}
+        value={value}
+        placeholder={placeholder}
+        onChange={(e) => onChange(e.target.value)}
+        className="pl-8 pr-8"
+      />
+      {value && (
+        <button
+          type="button"
+          onClick={() => onChange('')}
+          title="Clear search"
+          className="absolute right-2 top-1/2 -translate-y-1/2 rounded px-1.5 py-0.5 text-[11px] font-semibold text-fluent-textTertiary hover:bg-fluent-bg hover:text-fluent-text"
+        >
+          ✕
+        </button>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Pager for long lists: the first `pageSize` rows are shown, the rest stay
+ * behind a "show all" button so a big stock day doesn't scroll forever.
+ */
+export function usePager<T>(items: T[] | null | undefined, pageSize = 15) {
+  const [expanded, setExpanded] = useState(false)
+  const list = items ?? []
+  const total = list.length
+  const visible = expanded ? list : list.slice(0, pageSize)
+  return {
+    visible,
+    total,
+    expanded,
+    hasMore: total > pageSize,
+    toggle: () => setExpanded((v) => !v),
+    pageSize,
+  }
+}
+
+/** Debounce a fast-changing value (search boxes that hit the server). */
+export function useDebounced<T>(value: T, delay = 250): T {
+  const [debounced, setDebounced] = useState(value)
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(value), delay)
+    return () => clearTimeout(t)
+  }, [value, delay])
+  return debounced
+}
+
+/** "Show all / Show less" footer for a paged list. */
+export function PagerFooter({
+  total,
+  shown,
+  expanded,
+  onToggle,
+}: {
+  total: number
+  shown: number
+  expanded: boolean
+  onToggle: () => void
+}) {
+  if (total === 0) return null
+  return (
+    <div className="mt-2 flex items-center justify-between gap-3 text-xs text-fluent-textSecondary">
+      <span>
+        Showing {shown} of {total}
+      </span>
+      {total > shown || expanded ? (
+        <Button variant="ghost" size="sm" onClick={onToggle}>
+          {expanded ? '▲ Show less' : `▼ Show all ${total - shown} more`}
+        </Button>
+      ) : null}
+    </div>
   )
 }
 
